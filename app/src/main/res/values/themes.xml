@@ -1,0 +1,9 @@
+<resources>
+    <style name="Theme.OastXX" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/oast_ink</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowSplashScreenBackground">@color/oast_ink</item>
+    </style>
+</resources>

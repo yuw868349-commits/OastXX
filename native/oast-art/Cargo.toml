@@ -1,0 +1,12 @@
+[package]
+name = "oast-art"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "ART 方法钩子的公共接口"
+
+[dependencies]
+thiserror.workspace = true

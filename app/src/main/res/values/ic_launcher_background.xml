@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Pure white background for high-contrast black ink icon.
+         Change to #00000000 for transparent, or #000000 when using the white ink asset. -->
+    <color name="ic_launcher_background">#FFFFFF</color>
+</resources>

@@ -1,0 +1,27 @@
+# 构建产物
+target/
+build/
+.gradle/
+.kotlin/
+local.properties
+.cxx/
+*.apk
+*.aab
+*.so
+*.o
+*.a
+*.dex
+*.class
+
+# 本地工具与测试（只留本机）
+local/
+tmp/
+*.log
+*.keystore
+*.jks
+
+# 编辑器
+.idea/
+.vscode/
+*.iml
+.DS_Store

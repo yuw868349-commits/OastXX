@@ -1,0 +1,12 @@
+[package]
+name = "oast-binder"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Parcel 编解码和 binder 事务常量"
+
+[dependencies]
+thiserror.workspace = true
