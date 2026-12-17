@@ -6,13 +6,19 @@
 use thiserror::Error;
 
 mod linkage;
+mod linker;
 mod mapper;
 mod relocate;
+mod tls;
 mod unwind;
 
 pub use linkage::{Linkage, RelocKind, Relocation, Symbol, TlsInfo};
+pub use linker::{
+    HostSymbol, HostSymbols, ImageId, ImageInfo, LibrarySource, LinkError, Linker, RunReport,
+};
 pub use mapper::MappedImage;
-pub use relocate::{RelocateReport, RelocationContext};
+pub use relocate::{RelocateReport, RelocationContext, SymbolValue};
+pub use tls::{TlsLayout, TlsModule};
 pub use unwind::{CfaRule, FrameRow, RegisterRule, UnwindContext, UnwindTable};
 
 pub const PT_LOAD: u32 = 1;

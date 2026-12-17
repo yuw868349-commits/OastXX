@@ -1,7 +1,8 @@
 //! AArch64 静态重定位写入。
 //!
 //! 符号从镜像自己的动态符号表里取，未定义的交给外部解析器。
-//! TLS 和 ifunc 不猜 ABI，留给装载器回调，这里只负责把结果写对位置。
+//! ifunc 分两步走：普通重定位先全部落完，再统一调解析函数，免得某个库的
+//! 解析函数踩到还没重定位的 GOT。TLS 和跨镜像读也走回调，这里只把值写对位置。
 
 use std::collections::HashMap;
 
@@ -13,10 +14,24 @@ const STT_TLS: u8 = 6;
 const STT_GNU_IFUNC: u8 = 10;
 const MAX_COPY_BYTES: u64 = 64 * 1024 * 1024;
 
+/// 一次符号解析的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymbolValue {
+    /// 已经能直接用的地址。
+    Address(u64),
+    /// 解析函数地址；要等所有普通重定位落完再调。
+    Ifunc(u64),
+}
+
 /// 重定位需要外援的地方：外部符号、ifunc、TLS 和跨镜像读。
 pub trait RelocationContext {
     /// 找未定义符号的运行期地址。找不到返回 `None`。
     fn resolve_symbol(&self, name: &str) -> Option<u64>;
+
+    /// 分阶段解析用。默认直接走 `resolve_symbol`。
+    fn resolve_symbol_staged(&self, name: &str) -> Result<Option<SymbolValue>, ElfError> {
+        Ok(self.resolve_symbol(name).map(SymbolValue::Address))
+    }
 
     /// 调 ifunc 解析函数，返回最终地址。默认拒绝。
     fn resolve_ifunc(&mut self, resolver: u64) -> Result<u64, ElfError> {
@@ -49,6 +64,25 @@ pub trait RelocationContext {
         Err(ElfError::BadRelocation("没提供 TLSDESC 解析器"))
     }
 
+    /// 定义在本镜像里的符号，也可能被更靠前的镜像抢走。
+    ///
+    /// `binding` 是 ELF 的绑定值，`visibility` 是 `st_other & 3`。
+    /// 只有默认可见性的全局/弱符号才会被抢；默认不抢。
+    fn preempt_symbol(&mut self, _name: &str, _binding: u8, _visibility: u8) -> Option<u64> {
+        None
+    }
+
+    /// 分阶段抢占。默认包一层 `preempt_symbol`。
+    fn preempt_symbol_staged(
+        &mut self,
+        name: &str,
+        binding: u8,
+        visibility: u8,
+    ) -> Option<SymbolValue> {
+        self.preempt_symbol(name, binding, visibility)
+            .map(SymbolValue::Address)
+    }
+
     /// 从别的镜像读 `out.len()` 字节到 `out`，读得到返回 `true`。
     fn read_external(&self, _address: u64, _out: &mut [u8]) -> bool {
         false
@@ -63,6 +97,18 @@ pub struct RelocateReport {
     pub tls: usize,
 }
 
+pub(crate) struct PendingRelocation {
+    relocation: Relocation,
+    resolver: u64,
+    copy_size: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum StagedSymbol {
+    Value(u64),
+    Defer(u64),
+}
+
 impl MappedImage {
     /// 把镜像里的重定位全部写进映射。必须在 `protect` 之前调用。
     pub fn relocate(
@@ -70,6 +116,37 @@ impl MappedImage {
         image: &ElfImage<'_>,
         context: &mut dyn RelocationContext,
     ) -> Result<RelocateReport, ElfError> {
+        let (mut report, pending) = self.relocate_prepare(image, context)?;
+        if !pending.is_empty() {
+            if let Err(err) = self.make_executable(true) {
+                let _ = self.restore_initial_permissions();
+                return Err(err);
+            }
+            // 解析器要跑镜像里的代码，先把代码页放开；普通重定位已经落完。
+            let applied = self.relocate_pending(&pending, context);
+            let restored = self.restore_initial_permissions();
+            match applied {
+                Ok(extra) => {
+                    report.applied += extra.applied;
+                    report.ifunc += extra.ifunc;
+                    report.tls += extra.tls;
+                }
+                Err(err) => {
+                    let _ = restored;
+                    return Err(err);
+                }
+            }
+            restored?;
+        }
+        Ok(report)
+    }
+
+    /// 只落普通重定位，把 ifunc 攒起来交给 `relocate_pending`。
+    pub(crate) fn relocate_prepare(
+        &mut self,
+        image: &ElfImage<'_>,
+        context: &mut dyn RelocationContext,
+    ) -> Result<(RelocateReport, Vec<PendingRelocation>), ElfError> {
         if self.is_protected() {
             return Err(ElfError::BadLayout("镜像已经收过权限"));
         }
@@ -79,178 +156,126 @@ impl MappedImage {
         }
         let linkage = image.linkage()?;
         let mut report = RelocateReport::default();
+        let mut pending = Vec::new();
         let mut cache = HashMap::new();
-        let mut deferred = Vec::new();
 
         for relocation in &linkage.relocations {
-            if is_ifunc_relocation(&linkage, relocation)? {
-                deferred.push(relocation);
-                continue;
-            }
-            apply_one(self, &linkage, relocation, context, &mut cache, &mut report)?;
-            report.applied += 1;
-        }
-
-        if !deferred.is_empty() {
-            let needs_write = deferred
-                .iter()
-                .any(|relocation| self.target_is_executable(relocation));
-            if let Err(err) = self.make_executable(needs_write) {
-                let _ = self.restore_initial_permissions();
-                return Err(err);
-            }
-            // 解析器要跑镜像里的代码，先把代码页放开；普通重定位已经落完。
-            let applied = (|| -> Result<(), ElfError> {
-                for relocation in deferred {
-                    apply_one(self, &linkage, relocation, context, &mut cache, &mut report)?;
+            match relocation.kind {
+                RelocKind::Relative => {
+                    let value = self.bias().wrapping_add(relocation.addend as u64);
+                    write_u64(self, relocation.offset, value)?;
                     report.applied += 1;
                 }
-                Ok(())
-            })();
-            let restored = self.restore_initial_permissions();
-            applied?;
-            restored?;
+                RelocKind::IRelative => {
+                    let resolver_vaddr = u64::try_from(relocation.addend)
+                        .map_err(|_| ElfError::BadRelocation("ifunc 解析器地址"))?;
+                    let seg = self
+                        .segment_for(resolver_vaddr, 1)
+                        .map_err(|_| ElfError::BadRelocation("ifunc 解析器不在段里"))?;
+                    if seg.flags() & PF_X == 0 {
+                        return Err(ElfError::BadRelocation("ifunc 解析器段不可执行"));
+                    }
+                    let resolver = self
+                        .bias()
+                        .checked_add(resolver_vaddr)
+                        .ok_or(ElfError::Overflow)?;
+                    pending.push(PendingRelocation {
+                        relocation: *relocation,
+                        resolver,
+                        copy_size: 0,
+                    });
+                }
+                RelocKind::TlsDtpMod64 | RelocKind::TlsDtpOff64 | RelocKind::TlsTpOff64 => {
+                    let symbol_value = resolve_tls_symbol(&linkage, relocation, context)?;
+                    let value = context.resolve_tls(relocation, symbol_value)?;
+                    write_u64(self, relocation.offset, value)?;
+                    report.tls += 1;
+                    report.applied += 1;
+                }
+                RelocKind::TlsDesc => {
+                    let symbol_value = resolve_tls_symbol(&linkage, relocation, context)?;
+                    let (resolver, argument) =
+                        context.resolve_tls_desc(relocation, symbol_value)?;
+                    let second = relocation.offset.checked_add(8).ok_or(ElfError::Overflow)?;
+                    write_u64(self, relocation.offset, resolver)?;
+                    write_u64(self, second, argument)?;
+                    report.tls += 1;
+                    report.applied += 1;
+                }
+                RelocKind::Unknown(raw) => return Err(ElfError::UnsupportedRelocation(raw)),
+                _ => {
+                    let staged = resolve_symbol_staged(
+                        self,
+                        &linkage,
+                        relocation.symbol,
+                        context,
+                        &mut cache,
+                    )?;
+                    match staged {
+                        StagedSymbol::Value(value) => {
+                            let copy_size = if relocation.kind == RelocKind::Copy {
+                                linkage.symbol(relocation.symbol as usize)?.size
+                            } else {
+                                0
+                            };
+                            apply_resolved(self, relocation, value, copy_size, context)?;
+                            report.applied += 1;
+                        }
+                        StagedSymbol::Defer(resolver) => {
+                            let copy_size = if relocation.kind == RelocKind::Copy {
+                                linkage.symbol(relocation.symbol as usize)?.size
+                            } else {
+                                0
+                            };
+                            pending.push(PendingRelocation {
+                                relocation: *relocation,
+                                resolver,
+                                copy_size,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok((report, pending))
+    }
+
+    /// 调完攒下的 ifunc 解析函数，把结果写回去。
+    pub(crate) fn relocate_pending(
+        &mut self,
+        pending: &[PendingRelocation],
+        context: &mut dyn RelocationContext,
+    ) -> Result<RelocateReport, ElfError> {
+        if self.is_protected() {
+            return Err(ElfError::BadLayout("镜像已经收过权限"));
+        }
+        let mut report = RelocateReport::default();
+        let mut cache = HashMap::new();
+        for item in pending {
+            let target = match cache.get(&item.resolver) {
+                Some(&value) => value,
+                None => {
+                    let value = context.resolve_ifunc(item.resolver)?;
+                    cache.insert(item.resolver, value);
+                    report.ifunc += 1;
+                    value
+                }
+            };
+            apply_pending(self, item, target, context)?;
+            report.applied += 1;
         }
         Ok(report)
     }
-
-    fn target_is_executable(&self, relocation: &Relocation) -> bool {
-        let is_exec = |vaddr: u64| {
-            self.segment_for(vaddr, 1)
-                .is_ok_and(|seg| seg.flags() & PF_X != 0)
-        };
-        if is_exec(relocation.offset) {
-            return true;
-        }
-        relocation.kind == RelocKind::TlsDesc
-            && relocation.offset.checked_add(8).is_some_and(is_exec)
-    }
 }
 
-fn is_ifunc_relocation(linkage: &Linkage<'_>, relocation: &Relocation) -> Result<bool, ElfError> {
-    if relocation.kind == RelocKind::IRelative {
-        return Ok(true);
-    }
-    if relocation.symbol == 0 {
-        return Ok(false);
-    }
-    let symbol = linkage.symbol(relocation.symbol as usize)?;
-    Ok(symbol.is_defined() && symbol.kind() == STT_GNU_IFUNC)
-}
-
-fn apply_one(
-    mapped: &mut MappedImage,
-    linkage: &Linkage<'_>,
-    relocation: &Relocation,
-    context: &mut dyn RelocationContext,
-    cache: &mut HashMap<u32, u64>,
-    report: &mut RelocateReport,
-) -> Result<(), ElfError> {
-    let bias = mapped.bias();
-    match relocation.kind {
-        RelocKind::Relative => {
-            let value = bias.wrapping_add(relocation.addend as u64);
-            write_u64(mapped, relocation.offset, value)
-        }
-        RelocKind::IRelative => {
-            let resolver_vaddr = u64::try_from(relocation.addend)
-                .map_err(|_| ElfError::BadRelocation("ifunc 解析器地址"))?;
-            let seg = mapped
-                .segment_for(resolver_vaddr, 1)
-                .map_err(|_| ElfError::BadRelocation("ifunc 解析器不在段里"))?;
-            if seg.flags() & PF_X == 0 {
-                return Err(ElfError::BadRelocation("ifunc 解析器段不可执行"));
-            }
-            let resolver = bias.checked_add(resolver_vaddr).ok_or(ElfError::Overflow)?;
-            let value = context.resolve_ifunc(resolver)?;
-            report.ifunc += 1;
-            write_u64(mapped, relocation.offset, value)
-        }
-        RelocKind::Abs64 | RelocKind::GlobDat => {
-            let symbol =
-                resolve_symbol_value(mapped, linkage, relocation.symbol, context, cache, report)?;
-            let value = symbol.wrapping_add(relocation.addend as u64);
-            write_u64(mapped, relocation.offset, value)
-        }
-        RelocKind::Abs32 => {
-            let symbol =
-                resolve_symbol_value(mapped, linkage, relocation.symbol, context, cache, report)?;
-            let value = symbol.wrapping_add(relocation.addend as u64);
-            if value > u64::from(u32::MAX) {
-                return Err(ElfError::BadRelocation("ABS32 溢出"));
-            }
-            write_u32(mapped, relocation.offset, value as u32)
-        }
-        RelocKind::JumpSlot => {
-            let symbol =
-                resolve_symbol_value(mapped, linkage, relocation.symbol, context, cache, report)?;
-            write_u64(mapped, relocation.offset, symbol)
-        }
-        RelocKind::Copy => apply_copy(mapped, linkage, relocation, context, cache, report),
-        RelocKind::TlsDtpMod64 | RelocKind::TlsDtpOff64 | RelocKind::TlsTpOff64 => {
-            let symbol_value = resolve_tls_symbol(linkage, relocation, context)?;
-            let value = context.resolve_tls(relocation, symbol_value)?;
-            report.tls += 1;
-            write_u64(mapped, relocation.offset, value)
-        }
-        RelocKind::TlsDesc => {
-            let symbol_value = resolve_tls_symbol(linkage, relocation, context)?;
-            let (resolver, argument) = context.resolve_tls_desc(relocation, symbol_value)?;
-            report.tls += 1;
-            let second = relocation.offset.checked_add(8).ok_or(ElfError::Overflow)?;
-            write_u64(mapped, relocation.offset, resolver)?;
-            write_u64(mapped, second, argument)
-        }
-        RelocKind::Unknown(raw) => Err(ElfError::UnsupportedRelocation(raw)),
-    }
-}
-
-fn apply_copy(
-    mapped: &mut MappedImage,
-    linkage: &Linkage<'_>,
-    relocation: &Relocation,
-    context: &mut dyn RelocationContext,
-    cache: &mut HashMap<u32, u64>,
-    report: &mut RelocateReport,
-) -> Result<(), ElfError> {
-    if relocation.symbol == 0 {
-        return Err(ElfError::BadRelocation("COPY 缺符号"));
-    }
-    let symbol = linkage.symbol(relocation.symbol as usize)?;
-    if symbol.size > MAX_COPY_BYTES {
-        return Err(ElfError::BadRelocation("COPY 太大"));
-    }
-    let size = usize::try_from(symbol.size).map_err(|_| ElfError::Overflow)?;
-    if size == 0 {
-        return Ok(());
-    }
-    let address = resolve_symbol_value(mapped, linkage, relocation.symbol, context, cache, report)?;
-    let bias = mapped.bias();
-    let local = address
-        .checked_sub(bias)
-        .and_then(|vaddr| mapped.read(vaddr, size).ok())
-        .map(<[u8]>::to_vec);
-    let data = match local {
-        Some(bytes) => bytes,
-        None => {
-            let mut bytes = vec![0u8; size];
-            if !context.read_external(address, &mut bytes) {
-                return Err(ElfError::BadRelocation("COPY 源读不到"));
-            }
-            bytes
-        }
-    };
-    mapped.write(relocation.offset, &data)
-}
-
-fn resolve_symbol_value(
-    mapped: &mut MappedImage,
+fn resolve_symbol_staged(
+    mapped: &MappedImage,
     linkage: &Linkage<'_>,
     symbol_index: u32,
     context: &mut dyn RelocationContext,
-    cache: &mut HashMap<u32, u64>,
-    report: &mut RelocateReport,
-) -> Result<u64, ElfError> {
+    cache: &mut HashMap<u32, StagedSymbol>,
+) -> Result<StagedSymbol, ElfError> {
     if symbol_index == 0 {
         return Err(ElfError::BadRelocation("重定位缺符号"));
     }
@@ -258,46 +283,53 @@ fn resolve_symbol_value(
         return Ok(value);
     }
     let symbol = linkage.symbol(symbol_index as usize)?;
-    let value = if symbol.is_defined() {
-        defined_symbol_value(mapped, symbol, context, report)?
-    } else {
-        let resolved = context.resolve_symbol(symbol.name);
-        match resolved {
-            Some(value) => value,
-            None if symbol.binding() == STB_WEAK => 0,
-            None => return Err(ElfError::UnresolvedSymbol(symbol.name.to_owned())),
-        }
-    };
-    cache.insert(symbol_index, value);
-    Ok(value)
+    let staged = resolve_one_symbol(mapped, symbol, context)?;
+    cache.insert(symbol_index, staged);
+    Ok(staged)
 }
 
-fn defined_symbol_value(
-    mapped: &mut MappedImage,
+fn resolve_one_symbol(
+    mapped: &MappedImage,
     symbol: Symbol<'_>,
     context: &mut dyn RelocationContext,
-    report: &mut RelocateReport,
-) -> Result<u64, ElfError> {
-    if symbol.kind() == STT_TLS {
-        return Err(ElfError::BadRelocation("普通重定位指向 TLS 符号"));
-    }
-    if symbol.shndx == SHN_ABS {
-        return Ok(symbol.value);
-    }
-    let bias = mapped.bias();
-    if symbol.kind() == STT_GNU_IFUNC {
-        let seg = mapped
-            .segment_for(symbol.value, 1)
-            .map_err(|_| ElfError::BadRelocation("ifunc 符号不在段里"))?;
-        if seg.flags() & PF_X == 0 {
-            return Err(ElfError::BadRelocation("ifunc 符号段不可执行"));
+) -> Result<StagedSymbol, ElfError> {
+    if symbol.is_defined() {
+        if symbol.kind() == STT_TLS {
+            return Err(ElfError::BadRelocation("普通重定位指向 TLS 符号"));
         }
-        let resolver = bias.checked_add(symbol.value).ok_or(ElfError::Overflow)?;
-        let value = context.resolve_ifunc(resolver)?;
-        report.ifunc += 1;
-        return Ok(value);
+        if symbol.shndx == SHN_ABS {
+            return Ok(StagedSymbol::Value(symbol.value));
+        }
+        if let Some(value) =
+            context.preempt_symbol_staged(symbol.name, symbol.binding(), symbol.other & 0x3)
+        {
+            return Ok(match value {
+                SymbolValue::Address(address) => StagedSymbol::Value(address),
+                SymbolValue::Ifunc(resolver) => StagedSymbol::Defer(resolver),
+            });
+        }
+        let bias = mapped.bias();
+        if symbol.kind() == STT_GNU_IFUNC {
+            let seg = mapped
+                .segment_for(symbol.value, 1)
+                .map_err(|_| ElfError::BadRelocation("ifunc 符号不在段里"))?;
+            if seg.flags() & PF_X == 0 {
+                return Err(ElfError::BadRelocation("ifunc 符号段不可执行"));
+            }
+            let resolver = bias.checked_add(symbol.value).ok_or(ElfError::Overflow)?;
+            return Ok(StagedSymbol::Defer(resolver));
+        }
+        return Ok(StagedSymbol::Value(
+            bias.checked_add(symbol.value).ok_or(ElfError::Overflow)?,
+        ));
     }
-    bias.checked_add(symbol.value).ok_or(ElfError::Overflow)
+
+    match context.resolve_symbol_staged(symbol.name)? {
+        Some(SymbolValue::Address(value)) => Ok(StagedSymbol::Value(value)),
+        Some(SymbolValue::Ifunc(resolver)) => Ok(StagedSymbol::Defer(resolver)),
+        None if symbol.binding() == STB_WEAK => Ok(StagedSymbol::Value(0)),
+        None => Err(ElfError::UnresolvedSymbol(symbol.name.to_owned())),
+    }
 }
 
 fn resolve_tls_symbol(
@@ -320,6 +352,88 @@ fn resolve_tls_symbol(
         None if symbol.binding() == STB_WEAK => Ok(Some(0)),
         None => Err(ElfError::UnresolvedSymbol(symbol.name.to_owned())),
     }
+}
+
+fn apply_resolved(
+    mapped: &mut MappedImage,
+    relocation: &Relocation,
+    symbol_value: u64,
+    copy_size: u64,
+    context: &mut dyn RelocationContext,
+) -> Result<(), ElfError> {
+    match relocation.kind {
+        RelocKind::Abs64 | RelocKind::GlobDat => {
+            let value = symbol_value.wrapping_add(relocation.addend as u64);
+            write_u64(mapped, relocation.offset, value)
+        }
+        RelocKind::Abs32 => {
+            let value = symbol_value.wrapping_add(relocation.addend as u64);
+            if value > u64::from(u32::MAX) {
+                return Err(ElfError::BadRelocation("ABS32 溢出"));
+            }
+            write_u32(mapped, relocation.offset, value as u32)
+        }
+        RelocKind::JumpSlot => write_u64(mapped, relocation.offset, symbol_value),
+        RelocKind::Copy => apply_copy(mapped, relocation, symbol_value, copy_size, context),
+        _ => Err(ElfError::BadRelocation("符号重定位类型不对")),
+    }
+}
+
+fn apply_pending(
+    mapped: &mut MappedImage,
+    pending: &PendingRelocation,
+    target: u64,
+    context: &mut dyn RelocationContext,
+) -> Result<(), ElfError> {
+    let relocation = &pending.relocation;
+    match relocation.kind {
+        RelocKind::IRelative => write_u64(mapped, relocation.offset, target),
+        RelocKind::Abs64 | RelocKind::GlobDat => {
+            let value = target.wrapping_add(relocation.addend as u64);
+            write_u64(mapped, relocation.offset, value)
+        }
+        RelocKind::Abs32 => {
+            let value = target.wrapping_add(relocation.addend as u64);
+            if value > u64::from(u32::MAX) {
+                return Err(ElfError::BadRelocation("ABS32 溢出"));
+            }
+            write_u32(mapped, relocation.offset, value as u32)
+        }
+        RelocKind::JumpSlot => write_u64(mapped, relocation.offset, target),
+        RelocKind::Copy => apply_copy(mapped, relocation, target, pending.copy_size, context),
+        _ => Err(ElfError::BadRelocation("ifunc 重定位类型不对")),
+    }
+}
+
+fn apply_copy(
+    mapped: &mut MappedImage,
+    relocation: &Relocation,
+    address: u64,
+    size: u64,
+    context: &mut dyn RelocationContext,
+) -> Result<(), ElfError> {
+    if size > MAX_COPY_BYTES {
+        return Err(ElfError::BadRelocation("COPY 太大"));
+    }
+    let size = usize::try_from(size).map_err(|_| ElfError::Overflow)?;
+    if size == 0 {
+        return Ok(());
+    }
+    let local = address
+        .checked_sub(mapped.bias())
+        .and_then(|vaddr| mapped.read(vaddr, size).ok())
+        .map(<[u8]>::to_vec);
+    let data = match local {
+        Some(bytes) => bytes,
+        None => {
+            let mut bytes = vec![0u8; size];
+            if !context.read_external(address, &mut bytes) {
+                return Err(ElfError::BadRelocation("COPY 源读不到"));
+            }
+            bytes
+        }
+    };
+    mapped.write(relocation.offset, &data)
 }
 
 fn write_u64(mapped: &mut MappedImage, vaddr: u64, value: u64) -> Result<(), ElfError> {
