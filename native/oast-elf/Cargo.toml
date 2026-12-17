@@ -10,3 +10,4 @@ description = "ELF64 解析和装载计划"
 
 [dependencies]
 thiserror.workspace = true
+libc.workspace = true

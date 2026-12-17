@@ -1,0 +1,19 @@
+[package]
+name = "oast-snapshot"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "槽位数据的分块加密快照"
+
+[dependencies]
+chacha20poly1305.workspace = true
+libc.workspace = true
+oast-core = { path = "../oast-core" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true

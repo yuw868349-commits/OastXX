@@ -5,6 +5,16 @@
 
 use thiserror::Error;
 
+mod linkage;
+mod mapper;
+mod relocate;
+mod unwind;
+
+pub use linkage::{Linkage, RelocKind, Relocation, Symbol, TlsInfo};
+pub use mapper::MappedImage;
+pub use relocate::{RelocateReport, RelocationContext};
+pub use unwind::{CfaRule, FrameRow, RegisterRule, UnwindContext, UnwindTable};
+
 pub const PT_LOAD: u32 = 1;
 pub const PT_DYNAMIC: u32 = 2;
 pub const PT_PHDR: u32 = 6;
@@ -58,6 +68,51 @@ pub enum ElfError {
 
     #[error("入口 {entry:#x} 不在可执行段里")]
     BadEntry { entry: u64 },
+
+    #[error("没有 PT_DYNAMIC")]
+    NoDynamic,
+
+    #[error("动态段不合法：{0}")]
+    BadDynamic(&'static str),
+
+    #[error("动态字符串不合法")]
+    BadString,
+
+    #[error("动态符号索引越界：{0}")]
+    BadSymbol(usize),
+
+    #[error("重定位不合法：{0}")]
+    BadRelocation(&'static str),
+
+    #[error("不支持的动态标签 {0:#x}，不能直接装")]
+    UnsupportedDynamic(u64),
+
+    #[error("没有可用的符号哈希表")]
+    NoSymbolHash,
+
+    #[error("{op} 失败，errno={errno}")]
+    System { op: &'static str, errno: i32 },
+
+    #[error("装载布局不合法：{0}")]
+    BadLayout(&'static str),
+
+    #[error("地址不在镜像段里：{0:#x}")]
+    BadAddress(u64),
+
+    #[error("符号没找到：{0}")]
+    UnresolvedSymbol(String),
+
+    #[error("还不支持这种重定位：{0}")]
+    UnsupportedRelocation(u32),
+
+    #[error("没有异常展开信息")]
+    NoUnwindInfo,
+
+    #[error("异常展开信息不合法：{0}")]
+    BadUnwind(&'static str),
+
+    #[error("还不支持这种展开写法：{0}")]
+    UnsupportedUnwind(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +156,9 @@ impl<'a> ElfImage<'a> {
             return Err(ElfError::BadMagic);
         }
         if bytes[4] != ELFCLASS64 || bytes[5] != ELFDATA2LSB || bytes[6] != 1 {
+            return Err(ElfError::UnsupportedFormat);
+        }
+        if le32(bytes, 20)? != 1 {
             return Err(ElfError::UnsupportedFormat);
         }
 
@@ -205,6 +263,7 @@ impl<'a> ElfImage<'a> {
             min_vaddr = min_vaddr.min(map_start);
             max_vaddr = max_vaddr.max(map_end);
             segments.push(PlannedSegment {
+                vaddr: ph.vaddr,
                 map_vaddr: map_start,
                 map_size,
                 file_offset: ph.offset,
@@ -218,11 +277,25 @@ impl<'a> ElfImage<'a> {
             return Err(ElfError::NoLoadSegments);
         }
 
+        for (index, seg) in segments.iter().enumerate() {
+            let seg_end = seg.map_vaddr + seg.map_size;
+            for (other_index, other) in segments.iter().enumerate() {
+                if index != other_index
+                    && seg.map_vaddr < other.map_vaddr + other.map_size
+                    && other.map_vaddr < seg_end
+                {
+                    return Err(ElfError::BadSegment {
+                        index,
+                        reason: "装载页重叠",
+                    });
+                }
+            }
+        }
+
         if self.entry != 0 {
             let entry_ok = segments.iter().any(|seg| {
-                seg.flags & PF_X != 0
-                    && self.entry >= seg.map_vaddr
-                    && self.entry < seg.map_vaddr + seg.map_size
+                let file_end = seg.vaddr.saturating_add(seg.file_size);
+                seg.flags & PF_X != 0 && self.entry >= seg.vaddr && self.entry < file_end
             });
             if !entry_ok {
                 return Err(ElfError::BadEntry { entry: self.entry });
@@ -237,6 +310,11 @@ impl<'a> ElfImage<'a> {
             entry: self.entry,
             segments,
         })
+    }
+
+    /// 解开 PT_DYNAMIC：依赖、符号表、哈希表、重定位、初始化数组和 TLS。
+    pub fn linkage(&self) -> Result<Linkage<'a>, ElfError> {
+        linkage::parse_linkage(self.bytes, &self.phdrs)
     }
 
     /// 把文件偏移换成虚拟地址。表里找不到就返回 `None`。
@@ -254,6 +332,7 @@ impl<'a> ElfImage<'a> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlannedSegment {
+    pub vaddr: u64,
     pub map_vaddr: u64,
     pub map_size: u64,
     pub file_offset: u64,
@@ -277,8 +356,12 @@ impl LoadPlan {
     pub fn relocatable(&self, bias: u64) -> Option<Vec<PlannedSegment>> {
         let mut out = Vec::with_capacity(self.segments.len());
         for seg in &self.segments {
+            let vaddr = seg.vaddr.checked_add(bias)?;
+            let map_vaddr = seg.map_vaddr.checked_add(bias)?;
+            map_vaddr.checked_add(seg.map_size)?;
             out.push(PlannedSegment {
-                map_vaddr: seg.map_vaddr.checked_add(bias)?,
+                vaddr,
+                map_vaddr,
                 ..*seg
             });
         }
