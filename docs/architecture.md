@@ -34,7 +34,7 @@ OastXX 把「装别的 App 进来跑」拆成七层。上层负责像安卓，�
 
 ## 依赖
 
-LSPlant、ShadowHook、jni、libc、serde、serde_json、rusqlite、thiserror。
+LSPlant、ShadowHook、jni、libc、serde、serde_json、rusqlite、sha2、thiserror。
 
 ## 语言规则
 

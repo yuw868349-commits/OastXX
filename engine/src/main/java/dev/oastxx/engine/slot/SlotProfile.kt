@@ -17,4 +17,6 @@ data class SlotProfile(
     val label: String,
     val createdAtMs: Long,
     val enabled: Boolean = true,
+    /** 从 APK 建的分身记下文件指纹；从手机里直接拿的为 null。 */
+    val apkSha256: String? = null,
 )

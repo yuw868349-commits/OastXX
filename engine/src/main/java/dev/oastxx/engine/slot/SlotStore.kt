@@ -20,21 +20,29 @@ class SlotStore(context: Context) {
 
     fun list(): List<SlotProfile> = synchronized(lock) { readLocked() }
 
-    fun create(packageName: String, label: String, nowMs: Long = System.currentTimeMillis()): SlotProfile? =
-        synchronized(lock) {
-            val current = readLocked()
-            val used = current.mapTo(HashSet()) { it.id.raw }
-            val next = (1..SlotId.MAX).firstOrNull { it !in used } ?: return@synchronized null
-            val cleanLabel = label.trim().take(64).ifEmpty { packageName }
-            val profile = SlotProfile(
-                id = SlotId(next),
-                packageName = packageName,
-                label = cleanLabel,
-                createdAtMs = nowMs,
-            )
-            writeLocked(current + profile)
-            profile
+    fun create(
+        packageName: String,
+        label: String,
+        apkSha256: String? = null,
+        nowMs: Long = System.currentTimeMillis(),
+    ): SlotProfile? = synchronized(lock) {
+        if (apkSha256 != null) {
+            require(SHA256_PATTERN.matches(apkSha256)) { "APK 指纹不对" }
         }
+        val current = readLocked()
+        val used = current.mapTo(HashSet()) { it.id.raw }
+        val next = (1..SlotId.MAX).firstOrNull { it !in used } ?: return@synchronized null
+        val cleanLabel = label.trim().take(64).ifEmpty { packageName }
+        val profile = SlotProfile(
+            id = SlotId(next),
+            packageName = packageName,
+            label = cleanLabel,
+            createdAtMs = nowMs,
+            apkSha256 = apkSha256,
+        )
+        writeLocked(current + profile)
+        profile
+    }
 
     fun rename(id: SlotId, label: String): Boolean = synchronized(lock) {
         val cleanLabel = label.trim().take(64)
@@ -81,6 +89,8 @@ class SlotStore(context: Context) {
                 label = obj.optString("label", pkg).ifEmpty { pkg },
                 createdAtMs = obj.optLong("createdAtMs", 0L),
                 enabled = obj.optBoolean("enabled", true),
+                apkSha256 = obj.optString("apkSha256", "")
+                    .takeIf { SHA256_PATTERN.matches(it) },
             )
         }
         return out.sortedBy { it.id.raw }
@@ -98,7 +108,10 @@ class SlotStore(context: Context) {
                     .put("package", slot.packageName)
                     .put("label", slot.label)
                     .put("createdAtMs", slot.createdAtMs)
-                    .put("enabled", slot.enabled),
+                    .put("enabled", slot.enabled)
+                    .apply {
+                        slot.apkSha256?.let { put("apkSha256", it) }
+                    },
             )
         }
         val temp = File(dir, "slots.json.tmp")
@@ -113,5 +126,9 @@ class SlotStore(context: Context) {
         } catch (_: AtomicMoveNotSupportedException) {
             Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
         }
+    }
+
+    private companion object {
+        val SHA256_PATTERN = Regex("^[0-9a-f]{64}$")
     }
 }

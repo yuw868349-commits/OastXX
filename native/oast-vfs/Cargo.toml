@@ -9,4 +9,5 @@ repository.workspace = true
 description = "虚拟路径表和合成文件"
 
 [dependencies]
+oast-core = { path = "../oast-core" }
 thiserror.workspace = true

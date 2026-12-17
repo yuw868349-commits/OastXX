@@ -9,6 +9,10 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod provision;
+
+pub use provision::{IdentitySeed, provision_world, provision_world_with};
+
 /// 同一台设备上最多开多少个槽位。
 pub const MAX_SLOTS: u16 = 64;
 
@@ -84,6 +88,9 @@ pub struct SlotProfile {
     pub created_at_ms: u64,
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// 从 APK 建的分身记下文件指纹；从手机里直接拿的为空。
+    #[serde(default)]
+    pub apk_sha256: Option<String>,
 }
 
 impl SlotProfile {
@@ -107,6 +114,7 @@ impl SlotProfile {
             label,
             created_at_ms: now_ms,
             enabled: true,
+            apk_sha256: None,
         })
     }
 }
@@ -185,7 +193,12 @@ impl DeviceProfile {
             ("timezone", &self.timezone),
         ];
         for (name, value) in required {
-            if value.trim().is_empty() {
+            if value.trim().is_empty() || value.chars().any(char::is_control) {
+                return Err(CoreError::BadDevice(name));
+            }
+        }
+        for (name, value) in [("bootloader", &self.bootloader), ("serial", &self.serial)] {
+            if value.chars().any(char::is_control) {
                 return Err(CoreError::BadDevice(name));
             }
         }

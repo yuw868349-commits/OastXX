@@ -9,4 +9,5 @@ repository.workspace = true
 description = "seccomp-BPF 程序与系统调用常量"
 
 [dependencies]
+libc.workspace = true
 thiserror.workspace = true

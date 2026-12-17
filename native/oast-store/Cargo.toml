@@ -1,0 +1,15 @@
+[package]
+name = "oast-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "state.db：槽位、World State 和模块关系"
+
+[dependencies]
+oast-core = { path = "../oast-core" }
+rusqlite.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

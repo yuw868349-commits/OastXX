@@ -45,6 +45,12 @@ pub enum SeccompError {
 
     #[error("ERRNO 动作的 errno 必须是正数且小于 4096，收到 {0}")]
     BadErrno(u16),
+
+    #[error("这套过滤器只认 AArch64，当前是 {0}")]
+    UnsupportedArch(&'static str),
+
+    #[error("内核没收这条过滤规则，errno={0}")]
+    Os(i32),
 }
 
 /// 命中之后系统怎么对待这个线程。
@@ -165,6 +171,61 @@ impl SeccompProgram {
             filter: self.instructions.as_ptr(),
         })
     }
+}
+
+/// `seccomp(SECCOMP_SET_MODE_FILTER)` 的 mode。
+pub const SECCOMP_SET_MODE_FILTER: libc::c_ulong = 1;
+
+/// 把编好的过滤器装到当前线程上。装完就生效，撤不掉。
+///
+/// 只给 AArch64 用；宿主跑测试时架构不对会直接报错，不会真往内核里塞。
+pub fn install_current_thread(
+    program: &SeccompProgram,
+    no_new_privs: bool,
+) -> Result<(), SeccompError> {
+    if !cfg!(target_arch = "aarch64") {
+        return Err(SeccompError::UnsupportedArch(std::env::consts::ARCH));
+    }
+    let Some(fprog) = program.as_fprog() else {
+        return Err(SeccompError::TooLong(program.instructions().len()));
+    };
+
+    if no_new_privs {
+        // 先立 no_new_privs，不然没权限装过滤器；这步不改别的状态。
+        let rc = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+        if rc != 0 {
+            return Err(last_os_error());
+        }
+    }
+
+    // fprog 指向的内存还活着，内核只在这次调用里读它。
+    let rc = unsafe {
+        libc::syscall(
+            SYS_SECCOMP,
+            SECCOMP_SET_MODE_FILTER,
+            0usize,
+            &raw const fprog,
+        )
+    };
+    if rc != 0 {
+        return Err(last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "aarch64")]
+const SYS_SECCOMP: libc::c_long = 277;
+#[cfg(target_arch = "x86_64")]
+const SYS_SECCOMP: libc::c_long = 317;
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+compile_error!("还没给这个架构配 seccomp 号");
+
+fn last_os_error() -> SeccompError {
+    SeccompError::Os(
+        std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO),
+    )
 }
 
 /// arm64 通用系统调用号。只列我们真正会拦或会答的。

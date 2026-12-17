@@ -1,6 +1,9 @@
 package dev.oastxx.app.ui
 
 import android.graphics.Bitmap
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -81,8 +84,10 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import dev.oastxx.app.BuildConfig
+import dev.oastxx.engine.app.ApkArchiveStore
 import dev.oastxx.engine.app.AppRepository
 import dev.oastxx.engine.app.InstalledApp
+import dev.oastxx.engine.slot.SlotId
 import dev.oastxx.engine.slot.SlotProfile
 import dev.oastxx.engine.slot.SlotStore
 import kotlinx.coroutines.Dispatchers
@@ -99,6 +104,7 @@ private data class AppsState(
 fun HomeScreen() {
     val context = LocalContext.current
     val repository = remember(context) { AppRepository(context) }
+    val apkStore = remember(context) { ApkArchiveStore(context) }
     val store = remember(context) { SlotStore(context) }
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
@@ -106,6 +112,8 @@ fun HomeScreen() {
     var slots by remember { mutableStateOf<List<SlotProfile>>(emptyList()) }
     var slotsLoaded by remember { mutableStateOf(false) }
     var appsState by remember { mutableStateOf(AppsState()) }
+    var importedApps by remember { mutableStateOf<Map<String, InstalledApp>>(emptyMap()) }
+    var importing by remember { mutableStateOf(false) }
     var reloadToken by remember { mutableIntStateOf(0) }
 
     var pickerOpen by remember { mutableStateOf(false) }
@@ -114,9 +122,19 @@ fun HomeScreen() {
     var deleteTarget by remember { mutableStateOf<SlotProfile?>(null) }
 
     LaunchedEffect(Unit) {
-        slots = withContext(Dispatchers.IO) {
-            runCatching { store.list() }.getOrDefault(emptyList())
+        val loaded = withContext(Dispatchers.IO) {
+            runCatching {
+                val list = store.list()
+                val metas = list.asSequence()
+                    .mapNotNull { it.apkSha256 }
+                    .distinct()
+                    .mapNotNull { apkStore.inspect(it) }
+                    .associate { it.packageName to InstalledApp(it.packageName, it.label, it.icon) }
+                list to metas
+            }.getOrNull()
         }
+        slots = loaded?.first ?: emptyList()
+        importedApps = loaded?.second ?: emptyMap()
         slotsLoaded = true
     }
 
@@ -132,26 +150,77 @@ fun HomeScreen() {
 
     val createSlot: (InstalledApp) -> Unit = { app ->
         scope.launch {
-                val result = withContext(Dispatchers.IO) {
-                    runCatching { store.create(app.packageName, app.label) }
-                }
-                val created = result.getOrElse { error ->
-                    snackbar.showSnackbar("建分身失败：${error.message ?: "未知错误"}")
-                    return@launch
-                }
-                if (created == null) {
-                    snackbar.showSnackbar("分身已满 ${dev.oastxx.engine.slot.SlotId.MAX} 个，先删一个")
-                    return@launch
-                }
-                slots = withContext(Dispatchers.IO) {
-                    runCatching { store.list() }.getOrDefault(slots + created)
-                }
-                pickerOpen = false
-                snackbar.showSnackbar("已创建：${created.label} · 分身 ${created.id.raw.toString().padStart(2, '0')}")
+            val result = withContext(Dispatchers.IO) {
+                runCatching { store.create(app.packageName, app.label) }
+            }
+            val created = result.getOrElse { error ->
+                snackbar.showSnackbar("建分身失败：${error.message ?: "未知错误"}")
+                return@launch
+            }
+            if (created == null) {
+                snackbar.showSnackbar("分身已满 ${SlotId.MAX} 个，先删一个")
+                return@launch
+            }
+            slots = withContext(Dispatchers.IO) {
+                runCatching { store.list() }.getOrDefault(slots + created)
+            }
+            pickerOpen = false
+            snackbar.showSnackbar("已创建：${created.label} · 分身 ${created.id.raw.toString().padStart(2, '0')}")
         }
     }
 
-    val appsByPackage = remember(appsState.apps) { appsState.apps.associateBy { it.packageName } }
+    val importApk: (Uri) -> Unit = { uri ->
+        scope.launch {
+            importing = true
+            val result = try {
+                withContext(Dispatchers.IO) { runCatching { apkStore.import(uri) } }
+            } finally {
+                importing = false
+            }
+            val imported = result.getOrElse { error ->
+                snackbar.showSnackbar("导入失败：${error.message ?: "读不了这个文件"}")
+                return@launch
+            }
+            val created = withContext(Dispatchers.IO) {
+                runCatching { store.create(imported.packageName, imported.label, imported.sha256) }
+            }.getOrElse { error ->
+                withContext(Dispatchers.IO) {
+                    val stillUsed = runCatching {
+                        store.list().any { it.apkSha256 == imported.sha256 }
+                    }.getOrDefault(false)
+                    if (!stillUsed) apkStore.delete(imported.sha256)
+                }
+                snackbar.showSnackbar("建分身失败：${error.message ?: "未知错误"}")
+                return@launch
+            }
+            if (created == null) {
+                withContext(Dispatchers.IO) {
+                    val stillUsed = runCatching {
+                        store.list().any { it.apkSha256 == imported.sha256 }
+                    }.getOrDefault(false)
+                    if (!stillUsed) apkStore.delete(imported.sha256)
+                }
+                snackbar.showSnackbar("分身已满 ${SlotId.MAX} 个，先删一个")
+                return@launch
+            }
+            importedApps = importedApps + (
+                imported.packageName to InstalledApp(imported.packageName, imported.label, imported.icon)
+            )
+            slots = withContext(Dispatchers.IO) {
+                runCatching { store.list() }.getOrDefault(slots + created)
+            }
+            pickerOpen = false
+            snackbar.showSnackbar("已导入：${created.label} · 分身 ${created.id.raw.toString().padStart(2, '0')}")
+        }
+    }
+
+    val apkPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) importApk(uri)
+    }
+
+    val appsByPackage = remember(appsState.apps, importedApps) {
+        appsState.apps.associateBy { it.packageName } + importedApps
+    }
 
     Box(
         modifier = Modifier
@@ -264,8 +333,18 @@ fun HomeScreen() {
     if (pickerOpen) {
         PickerSheet(
             state = appsState,
-            onDismiss = { pickerOpen = false },
+            importing = importing,
+            onDismiss = { if (!importing) pickerOpen = false },
             onPick = createSlot,
+            onPickApk = {
+                apkPicker.launch(
+                    arrayOf(
+                        "application/vnd.android.package-archive",
+                        "application/octet-stream",
+                        "application/zip",
+                    ),
+                )
+            },
         )
     }
 
@@ -307,9 +386,18 @@ fun HomeScreen() {
                     }
                     deleteTarget = null
                     if (ok) {
-                        slots = withContext(Dispatchers.IO) {
-                            runCatching { store.list() }.getOrDefault(slots.filterNot { it.id == target.id })
+                        val remaining = withContext(Dispatchers.IO) {
+                            runCatching {
+                                val list = store.list()
+                                val sha = target.apkSha256
+                                if (sha != null && list.none { it.apkSha256 == sha }) {
+                                    apkStore.delete(sha)
+                                }
+                                list
+                            }.getOrDefault(slots.filterNot { it.id == target.id })
                         }
+                        slots = remaining
+                        importedApps = importedApps.filterKeys { pkg -> remaining.any { it.packageName == pkg } }
                         snackbar.showSnackbar("删掉了：${target.label}")
                     } else {
                         snackbar.showSnackbar("没找到这个分身")
@@ -686,8 +774,10 @@ private fun ErrorPanel(message: String, onRetry: () -> Unit) {
 @Composable
 private fun PickerSheet(
     state: AppsState,
+    importing: Boolean,
     onDismiss: () -> Unit,
     onPick: (InstalledApp) -> Unit,
+    onPickApk: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var query by remember { mutableStateOf("") }
@@ -715,13 +805,38 @@ private fun PickerSheet(
                 }
             }
 
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(10.dp))
+
+            Button(
+                onClick = onPickApk,
+                enabled = !importing,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+            ) {
+                if (importing) {
+                    CircularProgressIndicator(
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(16.dp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Text(if (importing) "正在导入…" else "选个 APK 文件")
+            }
+
+            Spacer(Modifier.height(12.dp))
 
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it.take(40) },
                 modifier = Modifier.fillMaxWidth(),
-                placeholder = { Text("搜应用") },
+                placeholder = { Text("搜手机里的应用") },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                 singleLine = true,
                 shape = RoundedCornerShape(18.dp),

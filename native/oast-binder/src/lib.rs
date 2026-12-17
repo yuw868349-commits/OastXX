@@ -36,6 +36,9 @@ pub enum ParcelError {
 
     #[error("对齐填充不是 0")]
     DirtyPadding,
+
+    #[error("字符串长度对不上：原来 {expected} 个 UTF-16 单元，现在 {got} 个")]
+    StringLengthMismatch { expected: usize, got: usize },
 }
 
 /// 往 Parcel 里写。所有写方法都保持 4 字节对齐。
@@ -271,4 +274,132 @@ impl<'a> ParcelReader<'a> {
         }
         Ok(())
     }
+}
+
+/// Parcel 里一个字符串占的区间。改字符串得先拿到它，别自己数偏移。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StringSpan {
+    /// 长度字段的起始位置。
+    pub offset: usize,
+    /// UTF-16 单元总数，含结尾的 0。
+    pub units: usize,
+    /// 字符数据加补位的总字节数（不含最前面的长度字段）。
+    pub payload_bytes: usize,
+}
+
+impl StringSpan {
+    #[must_use]
+    pub const fn total_bytes(self) -> usize {
+        4 + self.payload_bytes
+    }
+}
+
+/// 看 `offset` 处是不是一个合法的 String16，是的话把区间算出来。
+pub fn locate_string(data: &[u8], offset: usize) -> Result<StringSpan, ParcelError> {
+    let header_end = offset.checked_add(4).ok_or(ParcelError::Overflow)?;
+    if header_end > data.len() {
+        return Err(ParcelError::OutOfBounds {
+            at: offset,
+            need: 4,
+            left: data.len().saturating_sub(offset),
+        });
+    }
+    let len = i32::from_le_bytes([
+        data[offset],
+        data[offset + 1],
+        data[offset + 2],
+        data[offset + 3],
+    ]);
+    if len <= 0 {
+        return Err(ParcelError::BadStringLength(len));
+    }
+    let units = len as usize;
+    let byte_len = units
+        .checked_mul(2)
+        .ok_or(ParcelError::BadStringLength(len))?;
+    let pad = (ALIGN - byte_len % ALIGN) % ALIGN;
+    let payload_bytes = byte_len
+        .checked_add(pad)
+        .ok_or(ParcelError::BadStringLength(len))?;
+    let payload_at = header_end;
+    let end = payload_at
+        .checked_add(payload_bytes)
+        .ok_or(ParcelError::Overflow)?;
+    if end > data.len() {
+        return Err(ParcelError::OutOfBounds {
+            at: payload_at,
+            need: payload_bytes,
+            left: data.len().saturating_sub(payload_at),
+        });
+    }
+
+    let raw = &data[payload_at..payload_at + byte_len];
+    let last = u16::from_le_bytes([raw[byte_len - 2], raw[byte_len - 1]]);
+    if last != 0 {
+        return Err(ParcelError::MissingTerminator);
+    }
+    if pad > 0 && data[payload_at + byte_len..end].iter().any(|b| *b != 0) {
+        return Err(ParcelError::DirtyPadding);
+    }
+    let _ = decode_utf16(&raw[..byte_len - 2])?;
+
+    Ok(StringSpan {
+        offset,
+        units,
+        payload_bytes,
+    })
+}
+
+/// 读出 `offset` 处的字符串和它占的区间。
+pub fn string_at(data: &[u8], offset: usize) -> Result<(String, StringSpan), ParcelError> {
+    let span = locate_string(data, offset)?;
+    let start = offset + 4;
+    let raw = &data[start..start + span.units * 2];
+    let text = decode_utf16(&raw[..span.units * 2 - 2])?;
+    Ok((text, span))
+}
+
+/// 原地换字符串。长度必须一样，一个 UTF-16 单元都不能差。
+///
+/// 改完会把结尾 0 和补位都收拾干净；长度不一样就别硬塞，Parcel 会整体错位。
+pub fn patch_string_in_place(
+    data: &mut [u8],
+    offset: usize,
+    replacement: &str,
+) -> Result<StringSpan, ParcelError> {
+    let span = locate_string(data, offset)?;
+    let wanted = replacement
+        .encode_utf16()
+        .count()
+        .checked_add(1)
+        .ok_or(ParcelError::Overflow)?;
+    if wanted != span.units {
+        return Err(ParcelError::StringLengthMismatch {
+            expected: span.units,
+            got: wanted,
+        });
+    }
+    let payload_at = offset + 4;
+    let byte_len = span.units * 2;
+    let payload_end = payload_at + span.payload_bytes;
+    data[payload_at..payload_end].fill(0);
+    let mut at = payload_at;
+    for unit in replacement.encode_utf16() {
+        data[at..at + 2].copy_from_slice(&unit.to_le_bytes());
+        at += 2;
+    }
+    // 结尾 0 和补位已经在 fill(0) 里了。
+    debug_assert_eq!(at, payload_at + byte_len - 2);
+    Ok(span)
+}
+
+fn decode_utf16(raw: &[u8]) -> Result<String, ParcelError> {
+    let mut text = String::with_capacity(raw.len() / 2);
+    let units = raw
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]));
+    for decoded in char::decode_utf16(units) {
+        text.push(decoded.map_err(|_| ParcelError::BadUtf16)?);
+    }
+    Ok(text)
 }

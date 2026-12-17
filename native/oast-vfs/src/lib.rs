@@ -6,7 +6,14 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use oast_core::CoreError;
 use thiserror::Error;
+
+mod slot;
+mod world;
+
+pub use slot::{SlotFsSpec, build_slot_view};
+pub use world::install_world_view;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum VfsError {
@@ -15,6 +22,15 @@ pub enum VfsError {
 
     #[error("重定向目标必须绝对：{0:?}")]
     BadTarget(String),
+
+    #[error("世界档案不合法：{0}")]
+    BadWorld(#[from] CoreError),
+
+    #[error("世界档案缺字段，不能放行：{0}")]
+    IncompleteWorld(&'static str),
+
+    #[error("槽位文件视图不合法：{0}")]
+    BadSpec(&'static str),
 }
 
 /// 内存里拼出来的一份只读文件。
