@@ -81,6 +81,7 @@ const TRAPPED: &[u32] = &[
     nr::FACCESSAT2,
     nr::EXECVE,
     nr::EXECVEAT,
+    nr::SECCOMP,
 ];
 
 /// 一个槽位眼里的系统调用世界。建好之后只读，多个线程一起用。
@@ -223,10 +224,14 @@ impl SyscallRuntime {
             nr::LINKAT | nr::RENAMEAT | nr::RENAMEAT2 => self.handle_pair(backend, number, args),
             nr::IOCTL => self.handle_ioctl(backend, args),
             nr::EXECVE | nr::EXECVEAT => self.handle_exec(backend, number, args),
+            // 虚拟应用不许给自己叠过滤器：它加的规则会绕过整个视图，还会把我们挡在外面。
+            nr::SECCOMP => self.faulted(neg(libc::EPERM)),
             _ => {
                 self.ledger.bump(Stat::Unknown);
                 self.ledger.record_unknown(number);
-                backend.call(number, args)
+                // 我们自己的过滤表不拦这个号，能进到这里说明是安卓自带的策略拒了它。
+                // 再从门页发一次只会再吃一发 SIGSYS 把进程带走，按内核缺号处理。
+                self.faulted(neg(libc::ENOSYS))
             }
         }
     }

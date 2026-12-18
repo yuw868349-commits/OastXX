@@ -19,6 +19,15 @@ data class LaunchSpec(
     val launchedAtMs: Long,
     val pid: Int = 0,
     val bootedAtMs: Long = 0L,
+    val launchActivity: String = "",
+    val launchTheme: Int = 0,
+    val appTheme: Int = 0,
+    val appClass: String = "",
+    val softInputMode: Int = 0,
+    val versionName: String = "",
+    val versionCode: Long = 0L,
+    val targetSdk: Int = 0,
+    val preloadNativeLib: String = "",
 ) {
     fun toJson(): String = JSONObject()
         .put("token", token)
@@ -34,6 +43,15 @@ data class LaunchSpec(
         .put("launched_at_ms", launchedAtMs)
         .put("pid", pid)
         .put("booted_at_ms", bootedAtMs)
+        .put("launch_activity", launchActivity)
+        .put("launch_theme", launchTheme)
+        .put("app_theme", appTheme)
+        .put("app_class", appClass)
+        .put("soft_input_mode", softInputMode)
+        .put("version_name", versionName)
+        .put("version_code", versionCode)
+        .put("target_sdk", targetSdk)
+        .put("preload_native_lib", preloadNativeLib)
         .toString()
 
     companion object {
@@ -76,6 +94,15 @@ data class LaunchSpec(
                 launchedAtMs = obj.optLong("launched_at_ms", 0L),
                 pid = obj.optInt("pid", 0),
                 bootedAtMs = obj.optLong("booted_at_ms", 0L),
+                launchActivity = obj.optString("launch_activity", ""),
+                launchTheme = obj.optInt("launch_theme", 0),
+                appTheme = obj.optInt("app_theme", 0),
+                appClass = obj.optString("app_class", ""),
+                softInputMode = obj.optInt("soft_input_mode", 0),
+                versionName = obj.optString("version_name", ""),
+                versionCode = obj.optLong("version_code", 0L),
+                targetSdk = obj.optInt("target_sdk", 0),
+                preloadNativeLib = obj.optString("preload_native_lib", ""),
             )
         }
     }

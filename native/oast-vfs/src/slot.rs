@@ -36,10 +36,26 @@ pub fn build_slot_view(spec: &SlotFsSpec<'_>) -> Result<VirtualFs, VfsError> {
     // /data 整片关门，只留已安装 APK 和这个包名的私有目录。
     // 最长前缀会选中更具体的那条，两层的 .. 也钻不进别的目录。
     fs.add_deny("/data")?;
+    // 链接器建命名空间时会 stat /data，挡太死会把 /data 从许可表里丢掉。
+    fs.add_visible_self("/data")?;
     fs.add_redirect("/data/app", "/data/app")?;
 
     fs.add_redirect(&format!("/data/user/0/{}", spec.package), &data)?;
     fs.add_redirect(&format!("/data/data/{}", spec.package), &data)?;
+
+    // 宿主槽位里的原生库目录开一格给类加载器，路径两种写法都认。
+    let lib_dir = format!("{data}/lib");
+    fs.add_redirect(&lib_dir, &lib_dir)?;
+    let alt_lib = if let Some(rest) = data.strip_prefix("/data/user/0/") {
+        Some(format!("/data/data/{rest}/lib"))
+    } else if let Some(rest) = data.strip_prefix("/data/data/") {
+        Some(format!("/data/user/0/{rest}/lib"))
+    } else {
+        None
+    };
+    if let Some(alt) = alt_lib {
+        fs.add_redirect(&alt, &lib_dir)?;
+    }
 
     let sdcard = format!("{external}/sdcard");
     fs.add_redirect("/storage/emulated/0", &sdcard)?;

@@ -41,4 +41,6 @@ object OastNative {
         hostPackage: String,
         slotId: Int,
     ): String
+
+    external fun nativeOpenHiddenApi(): Boolean
 }

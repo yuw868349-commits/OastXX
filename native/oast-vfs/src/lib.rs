@@ -3,7 +3,7 @@
 //! 内核只看见一个绝对路径。这里决定它到底是：真的去磁盘、读一份假的、还是直接拒。
 //! 规则只存归一化后的绝对路径，查的时候取最长前缀。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use oast_core::CoreError;
@@ -86,6 +86,7 @@ pub enum FsMatch<'a, 'p> {
 #[derive(Debug, Clone, Default)]
 pub struct VirtualFs {
     exact: BTreeMap<String, SyntheticFile>,
+    visible: BTreeSet<String>,
     prefixes: BTreeMap<String, PrefixAction>,
 }
 
@@ -99,6 +100,12 @@ impl VirtualFs {
     pub fn add_file(&mut self, virtual_path: &str, file: SyntheticFile) -> Result<(), VfsError> {
         let path = normalize_path(virtual_path)?;
         self.exact.insert(path, file);
+        Ok(())
+    }
+
+    /// 让这个路径本身能被看见，但下面的东西照旧按规则拦。
+    pub fn add_visible_self(&mut self, path: &str) -> Result<(), VfsError> {
+        self.visible.insert(normalize_path(path)?);
         Ok(())
     }
 
@@ -133,6 +140,9 @@ impl VirtualFs {
                 return Some(FsMatch::Synthetic(file));
             }
         }
+        if self.visible.iter().any(|path| path.as_bytes() == normalized) {
+            return None;
+        }
 
         let mut best: Option<(&str, &PrefixAction)> = None;
         for (prefix, action) in &self.prefixes {
@@ -164,6 +174,9 @@ impl VirtualFs {
         let normalized = normalize_path(path).ok()?;
         if let Some(file) = self.exact.get(&normalized) {
             return Some(Resolved::Synthetic(file));
+        }
+        if self.visible.contains(&normalized) {
+            return None;
         }
 
         let mut best: Option<(&str, &PrefixAction)> = None;

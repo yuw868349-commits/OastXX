@@ -111,9 +111,7 @@ impl GatePage {
                         .unwrap_or(libc::EPERM),
                 });
             }
-            // 内核 6.10 起能封住重映射；老内核没这个号，返回 ENOSYS 就算了。
-            const SYS_MSEAL: libc::c_long = 462;
-            let _ = unsafe { libc::syscall(SYS_MSEAL, page.mapping.as_ptr(), size, 0usize) };
+            // 不碰 mseal：安卓应用自带的 seccomp 策略会直接把未放行的号打成 SIGSYS。
             // 提前验一遍范围，省得后面再错。
             let _ = GateRange::new(page.address, size as u64)?;
             page.size = size;

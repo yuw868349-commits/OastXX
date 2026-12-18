@@ -4,13 +4,14 @@
 //! Java 侧通过 IllegalStateException 拿到能看懂的错误，拿到 0、false 或空串就按失败处理。
 
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use jni::JNIEnv;
-use jni::objects::{JByteArray, JObject, JString};
-use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jint, jlong, jstring};
+use jni::objects::{JByteArray, JObject, JString, JValue};
+use jni::sys::{JNI_FALSE, JNI_TRUE, JNI_VERSION_1_6, jboolean, jint, jlong, jstring};
+use jni::{JNIEnv, JavaVM};
 use oast_core::{
     DeviceProfile, IdentitySeed, MAX_SLOTS, SlotId, SlotProfile, provision_world, validate_package,
 };
@@ -351,6 +352,55 @@ pub extern "system" fn Java_dev_oastxx_engine_jni_OastNative_nativeInstallRuntim
         install_runtime(runtime).map_err(|err| format!("安装系统调用运行时失败：{err}"))?;
         new_jstring(env, &slot.package)
     })
+}
+
+fn exempt_hidden_api(env: &mut JNIEnv<'_>) -> jni::errors::Result<()> {
+    let vm_runtime = env.find_class("dalvik/system/VMRuntime")?;
+    let runtime = env
+        .call_static_method(
+            &vm_runtime,
+            "getRuntime",
+            "()Ldalvik/system/VMRuntime;",
+            &[],
+        )?
+        .l()?;
+    let prefix = env.new_string("L")?;
+    let array = env.new_object_array(1, "java/lang/String", &prefix)?;
+    env.call_method(
+        &runtime,
+        "setHiddenApiExemptions",
+        "([Ljava/lang/String;)V",
+        &[JValue::Object(&array)],
+    )?;
+    Ok(())
+}
+
+/// 库一加载就把豁免打开。这里的调用栈挂在 java.lang.Runtime 下面，
+/// 算系统调用方，安卓 15 也不会把 setHiddenApiExemptions 拦下来。
+#[unsafe(no_mangle)]
+pub extern "system" fn JNI_OnLoad(vm: JavaVM, _reserved: *mut c_void) -> jint {
+    if let Ok(mut env) = vm.get_env() {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _ = exempt_hidden_api(&mut env);
+        }));
+        let _ = env.exception_clear();
+    }
+    JNI_VERSION_1_6
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_oastxx_engine_jni_OastNative_nativeOpenHiddenApi<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+) -> jboolean {
+    let outcome = catch_unwind(AssertUnwindSafe(|| exempt_hidden_api(&mut env)));
+    match outcome {
+        Ok(Ok(())) => JNI_TRUE,
+        _ => {
+            let _ = env.exception_clear();
+            JNI_FALSE
+        }
+    }
 }
 
 fn valid_sha256(value: &str) -> bool {

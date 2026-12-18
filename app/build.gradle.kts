@@ -43,39 +43,17 @@ abstract class GenerateOastStubs : DefaultTask() {
         val stubDir = File(srcRoot, stubPackage.replace('.', '/'))
         if (!stubDir.mkdirs()) error("建不了占位源码目录：${stubDir.absolutePath}")
 
-        File(stubDir, "Activities.kt").writeText(buildString {
-            appendLine("package $stubPackage")
-            appendLine()
-            appendLine("import dev.oastxx.engine.shell.ProxyActivity")
-            appendLine()
-            appendLine("// oast-stubgen 生成的占位 Activity。别手改。")
-            appendLine()
-            for (i in 0 until activityCount) {
-                appendLine("class a%04d : ProxyActivity()".format(i))
+        fun writeStubs(prefix: String, count: Int, superClass: String) {
+            for (i in 0 until count) {
+                val name = prefix + "%04d".format(i)
+                File(stubDir, "$name.java").writeText(
+                    "package $stubPackage;\n\npublic final class $name extends $superClass {}\n",
+                )
             }
-        })
-        File(stubDir, "Services.kt").writeText(buildString {
-            appendLine("package $stubPackage")
-            appendLine()
-            appendLine("import dev.oastxx.engine.shell.ProxyService")
-            appendLine()
-            appendLine("// oast-stubgen 生成的占位 Service。别手改。")
-            appendLine()
-            for (i in 0 until serviceCount) {
-                appendLine("class s%04d : ProxyService()".format(i))
-            }
-        })
-        File(stubDir, "Providers.kt").writeText(buildString {
-            appendLine("package $stubPackage")
-            appendLine()
-            appendLine("import dev.oastxx.engine.shell.ProxyProvider")
-            appendLine()
-            appendLine("// oast-stubgen 生成的占位 Provider。别手改。")
-            appendLine()
-            for (i in 0 until providerCount) {
-                appendLine("class c%04d : ProxyProvider()".format(i))
-            }
-        })
+        }
+        writeStubs("a", activityCount, "dev.oastxx.engine.shell.ProxyActivity")
+        writeStubs("s", serviceCount, "dev.oastxx.engine.shell.ProxyService")
+        writeStubs("c", providerCount, "dev.oastxx.engine.shell.ProxyProvider")
 
         val manifest = manifestFile.get().asFile
         val manifestRoot = manifest.parentFile
@@ -158,7 +136,7 @@ val generateOastStubs = tasks.register<GenerateOastStubs>("generateOastStubs") {
 androidComponents {
     onVariants { variant ->
         variant.sources.manifests.addGeneratedManifestFile(generateOastStubs, GenerateOastStubs::manifestFile)
-        variant.sources.kotlin?.addGeneratedSourceDirectory(generateOastStubs, GenerateOastStubs::sourceDir)
+        variant.sources.java?.addGeneratedSourceDirectory(generateOastStubs, GenerateOastStubs::sourceDir)
         variant.sources.jniLibs?.addGeneratedSourceDirectory(stageOastNative, StageOastNative::jniLibsDir)
     }
 }
@@ -172,8 +150,11 @@ android {
         applicationId = "dev.oastxx.app"
         minSdk = 35
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 12
+        versionName = "0.2.1"
+        ndk {
+            abiFilters += "arm64-v8a"
+        }
     }
 
     buildTypes {

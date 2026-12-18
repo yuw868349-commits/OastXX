@@ -413,6 +413,7 @@ pub mod nr {
     pub const PROCESS_VM_READV: u32 = 270;
     pub const PROCESS_VM_WRITEV: u32 = 271;
     pub const RENAMEAT2: u32 = 276;
+    pub const SECCOMP: u32 = 277;
     pub const GETRANDOM: u32 = 278;
     pub const MEMFD_CREATE: u32 = 279;
     pub const EXECVEAT: u32 = 281;

@@ -87,14 +87,14 @@ impl BufferPool {
 
 /// binder 代理句柄：真实句柄与槽位内虚拟句柄互查。
 ///
-/// 虚拟句柄固定落在 0x6000_0000 往上，和内核分配的小句柄分开，0 号
-/// servicemanager 永远不映射。
+/// 虚拟句柄从 0x4000 开始排，避开内核发的小句柄，0 号 servicemanager 不映射。
+/// 别往高位放：libbinder 拿句柄当下标，高位句柄会把它那张表撑到几十 G。
 pub(crate) struct HandlePool {
     slots: [AtomicU64; HANDLE_SLOTS],
 }
 
 impl HandlePool {
-    const BASE: u32 = 0x6000_0000;
+    const BASE: u32 = 0x4000;
 
     pub(crate) const fn new() -> Self {
         Self {
@@ -124,7 +124,7 @@ impl HandlePool {
     }
 
     pub(crate) fn virtualize(&self, real_handle: u32) -> Option<u32> {
-        if real_handle == 0 {
+        if real_handle == 0 || real_handle >= Self::BASE {
             return None;
         }
         for slot in &self.slots {

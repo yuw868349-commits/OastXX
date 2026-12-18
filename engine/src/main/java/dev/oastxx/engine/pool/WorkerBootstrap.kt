@@ -15,6 +15,7 @@ import java.nio.file.StandardCopyOption
 data class VirtualApkFiles(
     val basePath: String,
     val splitPaths: List<String>,
+    val libraryDir: String,
 )
 
 object WorkerState {
@@ -67,6 +68,8 @@ object WorkerBootstrap {
         val sdcard = File(externalRoot, "sdcard")
         if (!dataRoot.isDirectory && !dataRoot.mkdirs()) return fail("建不了槽位数据目录")
         if (!sdcard.isDirectory && !sdcard.mkdirs()) return fail("建不了槽位外部目录")
+        val libDir = File(dataRoot, "lib")
+        if (!libDir.isDirectory && !libDir.mkdirs()) return fail("建不了槽位原生库目录")
 
         val basePath: String
         if (spec.apkImported) {
@@ -85,6 +88,11 @@ object WorkerBootstrap {
         }
         for (split in spec.splitPaths) {
             if (!File(split).isFile) return fail("拆分包文件不全")
+        }
+        try {
+            extractNativeLibs(libDir, listOf(spec.apkPath) + spec.splitPaths)
+        } catch (t: Throwable) {
+            return fail("原生库解不出来：${t.message ?: t.javaClass.simpleName}")
         }
 
         val claimed = try {
@@ -107,7 +115,7 @@ object WorkerBootstrap {
         }
 
         WorkerState.spec = spec
-        WorkerState.apk = VirtualApkFiles(basePath, spec.splitPaths)
+        WorkerState.apk = VirtualApkFiles(basePath, spec.splitPaths, libDir.absolutePath)
         WorkerState.ready = true
         return true
     }
@@ -148,6 +156,51 @@ object WorkerBootstrap {
             }
         } finally {
             if (temp.exists()) temp.delete()
+        }
+    }
+
+    private fun extractNativeLibs(dest: File, apkPaths: List<String>) {
+        val prefix = "lib/arm64-v8a/"
+        for (path in apkPaths) {
+            val apk = File(path)
+            if (!apk.isFile) continue
+            java.util.zip.ZipFile(apk).use { zip ->
+                val entries = zip.entries()
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    if (entry.isDirectory) continue
+                    val name = entry.name
+                    if (!name.startsWith(prefix) || !name.endsWith(".so")) continue
+                    val fileName = name.substring(prefix.length)
+                    if (fileName.isEmpty() || fileName.contains('/')) continue
+                    val target = File(dest, fileName)
+                    if (entry.size > 0 && target.isFile && target.length() == entry.size) continue
+                    val temp = File(dest, "$fileName.tmp")
+                    if (temp.exists()) temp.delete()
+                    try {
+                        zip.getInputStream(entry).use { input ->
+                            FileOutputStream(temp).use { output ->
+                                val buffer = ByteArray(256 * 1024)
+                                while (true) {
+                                    val read = input.read(buffer)
+                                    if (read < 0) break
+                                    output.write(buffer, 0, read)
+                                }
+                                output.fd.sync()
+                            }
+                        }
+                        if (!temp.renameTo(target)) {
+                            Files.move(
+                                temp.toPath(),
+                                target.toPath(),
+                                StandardCopyOption.REPLACE_EXISTING,
+                            )
+                        }
+                    } finally {
+                        if (temp.exists()) temp.delete()
+                    }
+                }
+            }
         }
     }
 
