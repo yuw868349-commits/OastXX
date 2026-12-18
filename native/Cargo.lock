@@ -366,6 +366,11 @@ name = "oast-jni"
 version = "0.1.0"
 dependencies = [
  "jni",
+ "oast-core",
+ "oast-store",
+ "oast-sys",
+ "oast-vfs",
+ "serde_json",
 ]
 
 [[package]]

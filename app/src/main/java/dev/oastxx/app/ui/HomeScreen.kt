@@ -87,6 +87,8 @@ import dev.oastxx.app.BuildConfig
 import dev.oastxx.engine.app.ApkArchiveStore
 import dev.oastxx.engine.app.AppRepository
 import dev.oastxx.engine.app.InstalledApp
+import dev.oastxx.engine.pool.VirtualLauncher
+import dev.oastxx.engine.takeCodePoints
 import dev.oastxx.engine.slot.SlotId
 import dev.oastxx.engine.slot.SlotProfile
 import dev.oastxx.engine.slot.SlotStore
@@ -218,6 +220,25 @@ fun HomeScreen() {
         if (uri != null) importApk(uri)
     }
 
+    val launchSlot: (SlotProfile) -> Unit = { slot ->
+        scope.launch {
+            val prepared = withContext(Dispatchers.IO) {
+                runCatching { VirtualLauncher.prepare(context, slot) }
+            }
+            prepared.fold(
+                onSuccess = { spec ->
+                    val started = runCatching { VirtualLauncher.start(context, spec) }
+                    if (started.isFailure) {
+                        snackbar.showSnackbar("打不开：${started.exceptionOrNull()?.message ?: "启动失败"}")
+                    }
+                },
+                onFailure = { error ->
+                    snackbar.showSnackbar("打不开：${error.message ?: "启动失败"}")
+                },
+            )
+        }
+    }
+
     val appsByPackage = remember(appsState.apps, importedApps) {
         appsState.apps.associateBy { it.packageName } + importedApps
     }
@@ -257,6 +278,7 @@ fun HomeScreen() {
                         slots = slots,
                         appsByPackage = appsByPackage,
                         loaded = slotsLoaded,
+                        onLaunch = launchSlot,
                         onRename = { renameTarget = it },
                         onDelete = { deleteTarget = it },
                     )
@@ -519,6 +541,7 @@ private fun SlotsSection(
     slots: List<SlotProfile>,
     appsByPackage: Map<String, InstalledApp>,
     loaded: Boolean,
+    onLaunch: (SlotProfile) -> Unit,
     onRename: (SlotProfile) -> Unit,
     onDelete: (SlotProfile) -> Unit,
 ) {
@@ -591,6 +614,7 @@ private fun SlotsSection(
                     SlotCard(
                         slot = slot,
                         app = appsByPackage[slot.packageName],
+                        onLaunch = { onLaunch(slot) },
                         onRename = { onRename(slot) },
                         onDelete = { onDelete(slot) },
                     )
@@ -604,6 +628,7 @@ private fun SlotsSection(
 private fun SlotCard(
     slot: SlotProfile,
     app: InstalledApp?,
+    onLaunch: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -614,7 +639,8 @@ private fun SlotCard(
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
         modifier = Modifier
             .width(166.dp)
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(26.dp)),
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(26.dp))
+            .clickable(onClick = onLaunch),
     ) {
         Column(modifier = Modifier.padding(start = 16.dp, end = 10.dp, top = 14.dp, bottom = 16.dp)) {
             Row(verticalAlignment = Alignment.Top) {
@@ -834,7 +860,7 @@ private fun PickerSheet(
 
             OutlinedTextField(
                 value = query,
-                onValueChange = { query = it.take(40) },
+                onValueChange = { query = it.takeCodePoints(40) },
                 modifier = Modifier.fillMaxWidth(),
                 placeholder = { Text("搜手机里的应用") },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
@@ -920,7 +946,7 @@ private fun RenameDialog(
         text = {
             OutlinedTextField(
                 value = name,
-                onValueChange = { name = it.take(32) },
+                onValueChange = { name = it.takeCodePoints(32) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )

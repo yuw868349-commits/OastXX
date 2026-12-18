@@ -8,7 +8,7 @@ OastXX 把「装别的 App 进来跑」拆成七层。上层负责像安卓，�
 2. **binder 层（Rust）**：在 `BINDER_WRITE_READ` 入口接住驱动命令流和 Parcel，出站换宿主身份、回包换回虚拟身份；句柄放进独立虚拟段，缓冲和句柄走无锁对象池。规则由 `oast-aidlgen` 生成，默认按 SAFE 集合走，所有内核调用都经门页发出。
 3. **系统调用层（Rust）**：SIGSYS 同线程接管，无监听 fd、无 broker。seccomp-BPF 按指令指针豁免一块门页，拦截表里的系统调用从门页重发；路径先无分配归一化，再查槽位视图，合成文件走 memfd，重定向换真路径，拒绝直接回 `-EACCES`，不认识的调用放行并记账。exec 交给装过滤器前 fork 的干净帮手：属性、槽位文件和常见探测照 World State 回答，其他程序由帮手再 fork 工人跑。
 4. **虚拟世界层（Rust）**：`oast-vfs` 合成 `/proc`、`/sys` 只读文件面和路径重定向；属性区换头由它统管；`oast-core` 的 World State 是唯一事实源。
-5. **隐身层（Rust）**：`oast-elf` 读 ELF、排装载页、匿名 mmap 映射并收段权限与 RELRO；解动态段、GNU/SysV 符号哈希、RELA/RELR、Android APS2 打包重定位、初始化数组和 TLS；重定位按 AArch64 规则写入，ifunc、TLS 和外部符号走装载器回调。`Linker` 按 `DT_NEEDED` 排依赖图，统一映射全部镜像，做跨镜像符号和抢占、两阶段 ifunc 解析、静态 TLS 布局与 TLSDESC 解析 stub，再按依赖顺序调度 `DT_INIT`、`init_array` 和析构。`UnwindTable` 解 `.eh_frame_hdr`、CIE/FDE、CFI 指令和常用 DWARF 表达式，按 pc 算 CFA、寄存器规则和 LSDA，也记 AArch64 PAC 的 RA 状态翻转。人格函数和 landing pad 执行、实际栈回退、PAC/BTI 校验还得补齐。生产路径零文本补丁，身份解析唯一出口，堆栈净化，时序压噪，内存卫生。
+5. **隐身层（Rust）**：`oast-elf` 读 ELF、排装载页、匿名 mmap 映射并收段权限与 RELRO；解动态段、GNU/SysV 符号哈希、RELA/RELR、Android APS2 打包重定位、初始化数组和 TLS；重定位按 AArch64 规则写入，ifunc、TLS 和外部符号走装载器回调。`Linker` 按 `DT_NEEDED` 排依赖图，统一映射全部镜像，做跨镜像符号和抢占、两阶段 ifunc 解析、静态 TLS 布局与 TLSDESC 解析 stub，再按依赖顺序调度 `DT_INIT`、`init_array` 和析构。`UnwindTable` 解 `.eh_frame_hdr`、CIE/FDE、CFI 指令和常用 DWARF 表达式，按 pc 算 CFA、寄存器规则和 LSDA，也记 AArch64 PAC 的 RA 状态翻转；`oast-elf` 还解析 GNU 属性里的 BTI/PAC/GCS 位，在装载和统一调用时校验 BTI 落点。`StackWalker` 按 CFI 做实际栈回退，能剥 AArch64 返回地址的 PAC；`eh` 解 LSDA 的调用点、动作链、类型表和异常规格，完成两阶段判定、landing pad 校验，并在 AArch64 上把寄存器切进 landing pad。边界：展开和切换只面向 AArch64；类型表只支持固定宽度编码，`DW_OP_deref_size` 等少数冷门 DWARF 表达式仍会报不支持；LSDA 头里的 datarel 没有数据基址时不猜。生产路径零文本补丁，身份解析唯一出口，堆栈净化，时序压噪，内存卫生。
 6. **能力层**：模块引擎（老 Xposed API 与 libxposed 102，LSPlant + ShadowHook）、伪装引擎（设备、定位、网络、传感器、WebView）、槽位隔离墙、快照与加密（`oast-snapshot`：按块加密去重，清单也加密，恢复先写临时目录再改名）。
 7. **诊断层**：槽位、内存、延迟、崩溃和探针报告。诊断台在 App 内，探针和基准只留本机。
 
@@ -44,8 +44,8 @@ OastXX 把「装别的 App 进来跑」拆成七层。上层负责像安卓，�
   state.db
   apks/<sha256>.apk
   modules/<pkg>.apk
+  run/pool-N.json
   slots/<id>/data/
-  slots/<id>/profile.json
   slots/<id>/snapshots/index/<id>.idx
   slots/<id>/snapshots/objects/<xx>/<id>.obj
 ```
@@ -58,6 +58,14 @@ LSPlant、ShadowHook、jni、libc、serde、serde_json、rusqlite、sha2、chach
 
 ## 语言规则
 
-Rust edition 2024，最低 1.85。`unsafe extern "C" {}`、`#[unsafe(no_mangle)]`、`UnsafeCell` 这几条按 2024 的规矩写。库代码不用 `unwrap`，`unsafe` 块旁边写清凭什么安全。
+Rust edition 2024，最低 1.88。`unsafe extern "C" {}`、`#[unsafe(no_mangle)]`、`UnsafeCell` 这几条按 2024 的规矩写。库代码不用 `unwrap`，`unsafe` 块旁边写清凭什么安全。
 
 Kotlin 只碰框架层，不碰内存布局。所有跨进程数据都过 Rust。
+### 壳、JNI 和进程池现状
+
+- 占位组件：构建期由 app 的 `generateOastStubs` 按 `oast-stubgen` 的口径生成 2048 个 Activity、512 个 Service、128 个 Provider 和 `:p0` 到 `:p15` 十六条进程声明，源码和清单只落 `build/generated`。Activity、Service、Provider 分别继承 `ProxyActivity`、`ProxyService`、`ProxyProvider`。
+- JNI：`oast-jni` 编成 `liboastxx.so`。桥只递字符串、字节数组、整数和布尔；状态库句柄在 Rust 侧登记，槽位增删改查、World State 生成和工人进程运行时安装都在 Rust 里做。错误转成 `IllegalStateException`，Rust panic 在 FFI 边界拦住。
+- 进程池：主进程按「槽位 + 虚拟进程」稳定哈希选池，池租约放 `oast/run/pool-N.json`，写入走临时文件加原子改名，外面套文件锁。pid 写回后用 `ActivityManager` 和自己的 pid 表判活；同槽同虚拟进程复用已活着的池，池满返回明确错误。工人进程在 `OastApplication` 启动时读租约，装过滤器前把导入 APK 硬链或复制到 `slots/<id>/data/base.apk`、写回 pid，再调 JNI 安装 SIGSYS 运行时；装完后不再碰宿主私有目录。
+- 身份和状态：槽位档案改存 `state.db`，不再读写旧的 `slots.json`；32 字节身份种子用 Android Keystore 的 AES-GCM 密钥裹住后存私有偏好，解密失败直接报错，不重新生成。宿主设备档案照真实 Build、屏幕、ABI、语言、时区抄一份交给 Rust，再由种子按槽位派生 android_id、序列号和 WiFi 三样。
+- 壳：点分身卡片后主进程备好 APK 路径和租约，启动对应池的占位 Activity；`ProxyActivity` 校验 token、槽位号和池号后铺一个壳页，`ProxyService` 验完会话就收，`ProxyProvider` 是空实现。虚拟 Activity 的注入、APK 资源和类加载、AMS 代理、Service/Provider/Job/Alarm/Work 的虚拟调度还没接。
+- 边界：进程池固定 16 个并发虚拟进程，满了拒绝；一个池同一时刻只跑一个槽位的一套虚拟进程；原生库目前只打 `arm64-v8a`，32 位 ABI 没接；装好过滤器后工人进程连宿主自己的私有目录也进不去，宿主框架后续如果需要临时文件或 code_cache 得走白名单或门页。

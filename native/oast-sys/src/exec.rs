@@ -1011,12 +1011,11 @@ fn handle_request(runtime: &SyscallRuntime, payload: &[u8], fds: &[i32; 3]) -> (
     if base == b"sh" || base == b"mksh" {
         if req.argc >= 3 && req.argv[1] == b"-c" {
             let script = req.argv[2];
-            if let Some((tokens, count)) = split_shell_command(script) {
-                if let Some(status) =
+            if let Some((tokens, count)) = split_shell_command(script)
+                && let Some(status) =
                     run_probe(runtime, tokens.get(..count).unwrap_or_default(), fds)
-                {
-                    return (KIND_RAN, status);
-                }
+            {
+                return (KIND_RAN, status);
             }
             write_all(fds[2], b"sh: command blocked\n");
             return (KIND_RAN, 127);

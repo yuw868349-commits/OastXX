@@ -159,10 +159,10 @@ fn find_match(
             return Some((0, pkg.len()));
         }
     }
-    if mode.contains(IdentityMode::URI) {
-        if let Some(hit) = match_uri(payload, units, pkg) {
-            return Some(hit);
-        }
+    if mode.contains(IdentityMode::URI)
+        && let Some(hit) = match_uri(payload, units, pkg)
+    {
+        return Some(hit);
     }
     None
 }

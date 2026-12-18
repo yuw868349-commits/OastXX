@@ -114,10 +114,10 @@ impl HandlePool {
             return None;
         }
         for slot in &self.slots {
-            if let Some((real, virt)) = Self::unpack(slot.load(Ordering::Acquire)) {
-                if virt == virtual_handle {
-                    return Some(real);
-                }
+            if let Some((real, virt)) = Self::unpack(slot.load(Ordering::Acquire))
+                && virt == virtual_handle
+            {
+                return Some(real);
             }
         }
         None
@@ -128,10 +128,10 @@ impl HandlePool {
             return None;
         }
         for slot in &self.slots {
-            if let Some((real, virt)) = Self::unpack(slot.load(Ordering::Acquire)) {
-                if real == real_handle {
-                    return Some(virt);
-                }
+            if let Some((real, virt)) = Self::unpack(slot.load(Ordering::Acquire))
+                && real == real_handle
+            {
+                return Some(virt);
             }
         }
         for (index, slot) in self.slots.iter().enumerate() {

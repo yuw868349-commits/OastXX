@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import androidx.core.graphics.drawable.toBitmap
+import dev.oastxx.engine.takeCodePoints
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -151,7 +152,7 @@ class ApkArchiveStore(context: Context) {
         return ImportedApk(
             sha256 = sha256,
             packageName = packageName,
-            label = label.take(64),
+            label = label.takeCodePoints(64),
             icon = icon,
             sizeBytes = sizeBytes,
         )

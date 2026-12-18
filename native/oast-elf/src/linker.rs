@@ -16,6 +16,7 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use super::tls::{TlsInput, TlsLayout, TlsModule, TlsResolverStub};
+use crate::properties::{BranchKind, ElfProperties, bti_target_ok};
 use crate::relocate::SymbolValue;
 use crate::{
     ElfError, ElfImage, Linkage, MappedImage, PF_X, RelocKind, RelocateReport, Relocation,
@@ -215,6 +216,7 @@ struct SlotImage {
     init_array: Option<Range<u64>>,
     fini_array: Option<Range<u64>>,
     tls: Option<TlsModule>,
+    properties: ElfProperties,
     needs_tls_desc: bool,
     initialized: bool,
     finalized: bool,
@@ -532,6 +534,11 @@ impl Linker {
         Ok(self.image_slot(id)?.entry)
     }
 
+    /// 镜像声明的 AArch64 分支保护属性。
+    pub fn image_properties(&self, id: ImageId) -> Result<ElfProperties, LinkError> {
+        Ok(self.image_slot(id)?.properties)
+    }
+
     pub fn relocate_report(&self, id: ImageId) -> Result<RelocateReport, LinkError> {
         Ok(self.image_slot(id)?.report)
     }
@@ -603,7 +610,31 @@ impl Linker {
                 calls.push(self.code_address(mapped, vaddr)?);
             }
         }
+        if slot.properties.aarch64_bti {
+            for &address in &calls {
+                self.check_bti_target(id, mapped, address)?;
+            }
+        }
         Ok(calls)
+    }
+
+    fn check_bti_target(
+        &self,
+        id: ImageId,
+        mapped: &MappedImage,
+        address: u64,
+    ) -> Result<(), LinkError> {
+        let slot = self.image_slot(id)?;
+        let vaddr = address
+            .checked_sub(slot.bias)
+            .ok_or(LinkError::BadHook("BTI 入口不在镜像里"))?;
+        let bytes = mapped.read(vaddr, 4)?;
+        let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if bti_target_ok(word, BranchKind::Call) {
+            Ok(())
+        } else {
+            Err(LinkError::BadHook("BTI 入口首条指令不对"))
+        }
     }
 
     fn code_address(&self, mapped: &MappedImage, vaddr: u64) -> Result<u64, LinkError> {
@@ -631,10 +662,8 @@ impl Linker {
         }
         let bytes = mapped.read(range.start, len)?;
         let mut out = Vec::new();
-        for chunk in bytes.chunks_exact(8) {
-            let value = u64::from_le_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ]);
+        for chunk in bytes.as_chunks::<8>().0 {
+            let value = u64::from_le_bytes(*chunk);
             if value == 0 {
                 continue;
             }
@@ -666,6 +695,13 @@ impl Linker {
         if export.kind == STT_GNU_IFUNC {
             if !self.is_executable_runtime(address) {
                 return Err(ElfError::BadRelocation("ifunc 解析器不在可执行段").into());
+            }
+            if slot.properties.aarch64_bti {
+                let mapped = slot
+                    .mapped
+                    .as_ref()
+                    .ok_or(LinkError::Elf(ElfError::BadLayout("映射丢了")))?;
+                self.check_bti_target(id, mapped, address)?;
             }
             // 安全性：地址落在存活镜像的可执行段，ifunc 解析函数按 void *(*)(void) 调用。
             let value = unsafe {
@@ -861,6 +897,7 @@ fn map_images(
 
     for (index, raw) in raws.into_iter().enumerate() {
         let elf = ElfImage::parse(&raw.bytes)?;
+        let properties = elf.aarch64_properties()?;
         let linkage = elf.linkage()?;
         let mapped = MappedImage::map(&elf, page_size)?;
         let bias = mapped.bias();
@@ -919,6 +956,7 @@ fn map_images(
             init_array,
             fini_array,
             tls: None,
+            properties,
             needs_tls_desc,
             initialized: false,
             finalized: false,
@@ -1215,12 +1253,28 @@ impl RelocationContext for PendingCtx<'_> {
     }
 }
 
-fn is_executable_in(slots: &[SlotImage], address: u64) -> bool {
-    slots.iter().any(|slot| {
-        slot.exec_ranges
-            .iter()
-            .any(|(start, end)| address >= *start && address < *end)
-    })
+/// 读镜像里某个虚拟地址的头 4 个字节。重定位时当前镜像的映射可能临时拿在手里，
+/// 这时退回原始文件字节；代码页正常不会有文字重定位。
+fn code_word_in(slot: &SlotImage, vaddr: u64) -> Result<u32, ElfError> {
+    if let Some(mapped) = slot.mapped.as_ref() {
+        let bytes = mapped.read(vaddr, 4)?;
+        return Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+    }
+    let elf = ElfImage::parse(&slot.bytes)?;
+    let ph = elf
+        .load_segments()
+        .find(|ph| ph.is_executable() && vaddr >= ph.vaddr && vaddr - ph.vaddr < ph.filesz)
+        .ok_or(ElfError::BadAddress(vaddr))?;
+    let offset = ph
+        .offset
+        .checked_add(vaddr - ph.vaddr)
+        .ok_or(ElfError::Overflow)?;
+    let start = usize::try_from(offset).map_err(|_| ElfError::Overflow)?;
+    let bytes = slot
+        .bytes
+        .get(start..start + 4)
+        .ok_or(ElfError::BadAddress(vaddr))?;
+    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
 fn call_ifunc_in(
@@ -1231,8 +1285,22 @@ fn call_ifunc_in(
     if let Some(&cached) = cache.borrow().get(&resolver) {
         return Ok(cached);
     }
-    if !is_executable_in(slots, resolver) {
-        return Err(ElfError::BadRelocation("ifunc 解析器不在可执行段"));
+    let owner = slots
+        .iter()
+        .find(|slot| {
+            slot.exec_ranges
+                .iter()
+                .any(|(start, end)| resolver >= *start && resolver < *end)
+        })
+        .ok_or(ElfError::BadRelocation("ifunc 解析器不在可执行段"))?;
+    if owner.properties.aarch64_bti {
+        let vaddr = resolver
+            .checked_sub(owner.bias)
+            .ok_or(ElfError::BadRelocation("ifunc 解析器不在镜像里"))?;
+        let word = code_word_in(owner, vaddr)?;
+        if !bti_target_ok(word, BranchKind::Call) {
+            return Err(ElfError::BadRelocation("ifunc 解析器不是 BTI 落点"));
+        }
     }
     // 安全性：resolver 落在当前存活镜像的可执行段，按 void *(*)(void) 调用。
     let value = unsafe {

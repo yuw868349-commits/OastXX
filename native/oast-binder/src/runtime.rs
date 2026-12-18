@@ -193,40 +193,41 @@ impl BinderRuntime {
         let mut out_maps = OutMaps::new(io);
         let mut rewritten = false;
 
-        if wwr.write_size > 0 && wwr.write_buffer != 0 {
-            if let Ok(write_len) = usize::try_from(wwr.write_size) {
-                if write_len <= write_stack.len() {
-                    let buf = &mut write_stack[..write_len];
-                    if io.read(wwr.write_buffer, buf).is_ok() {
-                        match self.transform_write(io, buf, &mut out_maps) {
-                            Ok(changed) => {
-                                rewritten |= changed;
-                                write_ptr = buf.as_ptr() as u64;
-                            }
-                            Err(()) => {
-                                self.counters.malformed.fetch_add(1, Ordering::Relaxed);
-                            }
+        if wwr.write_size > 0
+            && wwr.write_buffer != 0
+            && let Ok(write_len) = usize::try_from(wwr.write_size)
+        {
+            if write_len <= write_stack.len() {
+                let buf = &mut write_stack[..write_len];
+                if io.read(wwr.write_buffer, buf).is_ok() {
+                    match self.transform_write(io, buf, &mut out_maps) {
+                        Ok(changed) => {
+                            rewritten |= changed;
+                            write_ptr = buf.as_ptr() as u64;
+                        }
+                        Err(()) => {
+                            self.counters.malformed.fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                } else {
-                    match Mapping::map(io, write_len) {
-                        Ok(mut map) => {
-                            if io.read(wwr.write_buffer, map.as_mut()).is_ok() {
-                                match self.transform_write(io, map.as_mut(), &mut out_maps) {
-                                    Ok(changed) => {
-                                        rewritten |= changed;
-                                        write_ptr = map.addr;
-                                        scratch_write = Some(map);
-                                    }
-                                    Err(()) => {
-                                        self.counters.malformed.fetch_add(1, Ordering::Relaxed);
-                                    }
+                }
+            } else {
+                match Mapping::map(io, write_len) {
+                    Ok(mut map) => {
+                        if io.read(wwr.write_buffer, map.as_mut()).is_ok() {
+                            match self.transform_write(io, map.as_mut(), &mut out_maps) {
+                                Ok(changed) => {
+                                    rewritten |= changed;
+                                    write_ptr = map.addr;
+                                    scratch_write = Some(map);
+                                }
+                                Err(()) => {
+                                    self.counters.malformed.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
                         }
-                        Err(_) => {
-                            self.counters.map_failures.fetch_add(1, Ordering::Relaxed);
-                        }
+                    }
+                    Err(_) => {
+                        self.counters.map_failures.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
@@ -451,43 +452,43 @@ impl BinderRuntime {
                 if io.read(buf + (pos + 4) as u64, &mut raw).is_err() {
                     break;
                 }
-                if let Some(mut tr) = TransactionData::decode(&raw) {
-                    if tr.data_size > 0 && tr.buffer != 0 {
-                        match self.rewrite_parcel(
-                            io,
-                            tr.buffer,
-                            tr.data_size,
-                            tr.offsets,
-                            tr.offsets_size,
-                            Direction::Incoming,
-                            tr.code,
-                            cmd != BR_REPLY,
-                        ) {
-                            Ok(Some(hit)) => {
-                                if self.pool.buffers.insert(hit.addr, tr.buffer, hit.len) {
-                                    tr.data_size = hit.new_size as u64;
-                                    tr.buffer = hit.addr;
-                                    if tr.offsets_size > 0 {
-                                        tr.offsets =
-                                            hit.addr.wrapping_add(align8(hit.new_size) as u64);
-                                    }
-                                    let encoded = tr.encode();
-                                    if io.write(buf + (pos + 4) as u64, &encoded).is_err() {
-                                        if let Some((_, len)) = self.pool.buffers.remove(hit.addr) {
-                                            io.unmap(hit.addr, len);
-                                        }
-                                    } else {
-                                        changed = true;
+                if let Some(mut tr) = TransactionData::decode(&raw)
+                    && tr.data_size > 0
+                    && tr.buffer != 0
+                {
+                    match self.rewrite_parcel(
+                        io,
+                        tr.buffer,
+                        tr.data_size,
+                        tr.offsets,
+                        tr.offsets_size,
+                        Direction::Incoming,
+                        tr.code,
+                        cmd != BR_REPLY,
+                    ) {
+                        Ok(Some(hit)) => {
+                            if self.pool.buffers.insert(hit.addr, tr.buffer, hit.len) {
+                                tr.data_size = hit.new_size as u64;
+                                tr.buffer = hit.addr;
+                                if tr.offsets_size > 0 {
+                                    tr.offsets = hit.addr.wrapping_add(align8(hit.new_size) as u64);
+                                }
+                                let encoded = tr.encode();
+                                if io.write(buf + (pos + 4) as u64, &encoded).is_err() {
+                                    if let Some((_, len)) = self.pool.buffers.remove(hit.addr) {
+                                        io.unmap(hit.addr, len);
                                     }
                                 } else {
-                                    self.counters.pool_full.fetch_add(1, Ordering::Relaxed);
-                                    io.unmap(hit.addr, hit.len);
+                                    changed = true;
                                 }
+                            } else {
+                                self.counters.pool_full.fetch_add(1, Ordering::Relaxed);
+                                io.unmap(hit.addr, hit.len);
                             }
-                            Ok(None) => {}
-                            Err(()) => {
-                                self.counters.malformed.fetch_add(1, Ordering::Relaxed);
-                            }
+                        }
+                        Ok(None) => {}
+                        Err(()) => {
+                            self.counters.malformed.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 }
@@ -775,7 +776,7 @@ struct Objects<'a> {
 
 impl<'a> Objects<'a> {
     fn new(data: &'a [u8], offsets: &'a [u8]) -> Result<Self, ()> {
-        if offsets.len() % 8 != 0 {
+        if !offsets.len().is_multiple_of(8) {
             return Err(());
         }
         let count = offsets.len() / 8;
@@ -1027,15 +1028,15 @@ fn plan_scan(
             oi += 1;
             continue;
         }
-        if let Some((start, end)) = skip {
-            if pos == start {
-                if end <= start || end > data.len() {
-                    return Err(());
-                }
-                new_size = new_size.checked_add(end - start).ok_or(())?;
-                pos = end;
-                continue;
+        if let Some((start, end)) = skip
+            && pos == start
+        {
+            if end <= start || end > data.len() {
+                return Err(());
             }
+            new_size = new_size.checked_add(end - start).ok_or(())?;
+            pos = end;
+            continue;
         }
         let limit = objects
             .next_offset(oi)
@@ -1045,19 +1046,19 @@ fn plan_scan(
             return Err(());
         }
         let opaque_end = opaque.end_at(pos).map(|end| end.min(limit));
-        if opaque_end.is_none() && pos + 4 <= limit {
-            if let Some((parsed, hit)) = inspect_string(data, pos, limit, identity, mode, direction)
-            {
-                if let Some(hit) = hit {
-                    new_size = new_size.checked_add(hit.new_total).ok_or(())?;
-                    pos += hit.old_total;
-                    changed = true;
-                } else {
-                    new_size = new_size.checked_add(parsed.total).ok_or(())?;
-                    pos += parsed.total;
-                }
-                continue;
+        if opaque_end.is_none()
+            && pos + 4 <= limit
+            && let Some((parsed, hit)) = inspect_string(data, pos, limit, identity, mode, direction)
+        {
+            if let Some(hit) = hit {
+                new_size = new_size.checked_add(hit.new_total).ok_or(())?;
+                pos += hit.old_total;
+                changed = true;
+            } else {
+                new_size = new_size.checked_add(parsed.total).ok_or(())?;
+                pos += parsed.total;
             }
+            continue;
         }
         let visible = opaque_end.unwrap_or(limit);
         let chunk = if opaque_end.is_some() {
@@ -1110,11 +1111,11 @@ fn emit_parcel(
                     Direction::Outgoing => pool.handles.resolve_virtual(handle),
                     Direction::Incoming => pool.handles.virtualize(handle),
                 };
-                if let Some(mapped) = mapped {
-                    if mapped != handle {
-                        put_u32(out, pos_out + 8, mapped);
-                        handles += 1;
-                    }
+                if let Some(mapped) = mapped
+                    && mapped != handle
+                {
+                    put_u32(out, pos_out + 8, mapped);
+                    handles += 1;
                 }
             }
             pos_in += len;
@@ -1122,76 +1123,76 @@ fn emit_parcel(
             oi += 1;
             continue;
         }
-        if let Some((start, end)) = skip {
-            if pos_in == start {
-                let len = end.checked_sub(start).ok_or(())?;
-                if end > data.len() || pos_out + len > out.len() {
-                    return Err(());
-                }
-                out[pos_out..pos_out + len].copy_from_slice(&data[pos_in..end]);
-                pos_in = end;
-                pos_out += len;
-                continue;
+        if let Some((start, end)) = skip
+            && pos_in == start
+        {
+            let len = end.checked_sub(start).ok_or(())?;
+            if end > data.len() || pos_out + len > out.len() {
+                return Err(());
             }
+            out[pos_out..pos_out + len].copy_from_slice(&data[pos_in..end]);
+            pos_in = end;
+            pos_out += len;
+            continue;
         }
         let limit = objects
             .next_offset(oi)
             .unwrap_or(data.len())
             .min(data.len());
         let opaque_end = opaque.end_at(pos_in).map(|end| end.min(limit));
-        if opaque_end.is_none() && pos_in + 4 <= limit {
-            if let Some((parsed, hit)) =
+        if opaque_end.is_none()
+            && pos_in + 4 <= limit
+            && let Some((parsed, hit)) =
                 inspect_string(data, pos_in, limit, identity, mode, direction)
-            {
-                let Some(hit) = hit else {
-                    if pos_out + parsed.total > out.len() {
-                        return Err(());
-                    }
-                    let src = data.get(pos_in..pos_in + parsed.total).ok_or(())?;
-                    out[pos_out..pos_out + parsed.total].copy_from_slice(src);
-                    pos_in += parsed.total;
-                    pos_out += parsed.total;
-                    continue;
-                };
-                let (_, to) = identity.sides(direction);
-                let new_units_total = hit.units_total - hit.old_prefix + hit.new_prefix;
-                let payload_src = pos_in + 4;
-                let payload_dst = pos_out + 4;
-                let new_byte_len = new_units_total * 2;
-                if pos_out + hit.new_total > out.len() {
+        {
+            let Some(hit) = hit else {
+                if pos_out + parsed.total > out.len() {
                     return Err(());
                 }
-                put_u32(out, pos_out, new_units_total as u32);
-                let head_bytes = hit.start * 2;
-                if head_bytes > 0 {
-                    out[payload_dst..payload_dst + head_bytes]
-                        .copy_from_slice(&data[payload_src..payload_src + head_bytes]);
-                }
-                for (index, byte) in to.iter().enumerate() {
-                    let unit = u16::from(*byte).to_le_bytes();
-                    let at = payload_dst + (hit.start + index) * 2;
-                    out[at..at + 2].copy_from_slice(&unit);
-                }
-                let tail_units = hit.units_total - (hit.start + hit.old_prefix);
-                let tail_src = payload_src + (hit.start + hit.old_prefix) * 2;
-                let tail_dst = payload_dst + (hit.start + hit.new_prefix) * 2;
-                if tail_units > 0 {
-                    out[tail_dst..tail_dst + tail_units * 2]
-                        .copy_from_slice(&data[tail_src..tail_src + tail_units * 2]);
-                }
-                let pad_start = payload_dst + new_byte_len;
-                let pad_end = payload_dst + align4(new_byte_len);
-                if pad_end != pos_out + hit.new_total || pad_end > out.len() {
-                    return Err(());
-                }
-                for byte in &mut out[pad_start..pad_end] {
-                    *byte = 0;
-                }
-                pos_in += hit.old_total;
-                pos_out += hit.new_total;
-                strings += 1;
+                let src = data.get(pos_in..pos_in + parsed.total).ok_or(())?;
+                out[pos_out..pos_out + parsed.total].copy_from_slice(src);
+                pos_in += parsed.total;
+                pos_out += parsed.total;
                 continue;
+            };
+            let (_, to) = identity.sides(direction);
+            let new_units_total = hit.units_total - hit.old_prefix + hit.new_prefix;
+            let payload_src = pos_in + 4;
+            let payload_dst = pos_out + 4;
+            let new_byte_len = new_units_total * 2;
+            if pos_out + hit.new_total > out.len() {
+                return Err(());
             }
+            put_u32(out, pos_out, new_units_total as u32);
+            let head_bytes = hit.start * 2;
+            if head_bytes > 0 {
+                out[payload_dst..payload_dst + head_bytes]
+                    .copy_from_slice(&data[payload_src..payload_src + head_bytes]);
+            }
+            for (index, byte) in to.iter().enumerate() {
+                let unit = u16::from(*byte).to_le_bytes();
+                let at = payload_dst + (hit.start + index) * 2;
+                out[at..at + 2].copy_from_slice(&unit);
+            }
+            let tail_units = hit.units_total - (hit.start + hit.old_prefix);
+            let tail_src = payload_src + (hit.start + hit.old_prefix) * 2;
+            let tail_dst = payload_dst + (hit.start + hit.new_prefix) * 2;
+            if tail_units > 0 {
+                out[tail_dst..tail_dst + tail_units * 2]
+                    .copy_from_slice(&data[tail_src..tail_src + tail_units * 2]);
+            }
+            let pad_start = payload_dst + new_byte_len;
+            let pad_end = payload_dst + align4(new_byte_len);
+            if pad_end != pos_out + hit.new_total || pad_end > out.len() {
+                return Err(());
+            }
+            for byte in &mut out[pad_start..pad_end] {
+                *byte = 0;
+            }
+            pos_in += hit.old_total;
+            pos_out += hit.new_total;
+            strings += 1;
+            continue;
         }
         let visible = opaque_end.unwrap_or(limit);
         let chunk = if opaque_end.is_some() {

@@ -465,10 +465,10 @@ pub(crate) fn parse_linkage<'a>(
         if raw.rela.is_some() || raw.relasz.is_some() {
             return Err(ElfError::BadDynamic("RELA 和 ANDROID_RELA 同时存在"));
         }
-        if let Some(ent) = raw.relaent {
-            if ent != RELA_ENTRY_SIZE {
-                return Err(ElfError::BadDynamic("DT_RELAENT"));
-            }
+        if let Some(ent) = raw.relaent
+            && ent != RELA_ENTRY_SIZE
+        {
+            return Err(ElfError::BadDynamic("DT_RELAENT"));
         }
         parse_android_rela(
             bytes,
@@ -809,10 +809,10 @@ fn parse_rela_entries(
         (Some(vaddr), Some(size)) => (vaddr, size),
         _ => return Err(ElfError::BadDynamic("RELA 地址和大小不配对")),
     };
-    if let Some(ent) = ent {
-        if ent != RELA_ENTRY_SIZE {
-            return Err(ElfError::BadDynamic("DT_RELAENT"));
-        }
+    if let Some(ent) = ent
+        && ent != RELA_ENTRY_SIZE
+    {
+        return Err(ElfError::BadDynamic("DT_RELAENT"));
     }
     if size % RELA_ENTRY_SIZE != 0 {
         return Err(ElfError::BadRelocation("RELA 大小"));
@@ -998,12 +998,12 @@ fn parse_relr(
         return Ok(Vec::new());
     }
     let vaddr = raw.relr.ok_or(ElfError::BadDynamic("缺 DT_RELR"))?;
-    if let Some(ent) = raw.relrent {
-        if ent != RELR_ENTRY_SIZE {
-            return Err(ElfError::BadDynamic("DT_RELRENT"));
-        }
+    if let Some(ent) = raw.relrent
+        && ent != RELR_ENTRY_SIZE
+    {
+        return Err(ElfError::BadDynamic("DT_RELRENT"));
     }
-    if size % RELR_ENTRY_SIZE != 0 {
+    if !size.is_multiple_of(RELR_ENTRY_SIZE) {
         return Err(ElfError::BadRelocation("RELR 大小"));
     }
     let slice = vaddr_slice(bytes, phdrs, vaddr, size)?;

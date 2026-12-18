@@ -27,7 +27,7 @@ impl Opaque {
                 let len = raw as usize;
                 let mut end = None;
                 if get_u32(data, pos + 4) == Some(BUNDLE_MAGIC)
-                    && len % 4 == 0
+                    && len.is_multiple_of(4)
                     && let Some(stop) = pos.checked_add(8).and_then(|s| s.checked_add(len))
                     && stop <= data.len()
                 {

@@ -224,10 +224,10 @@ impl Manifest {
             if prev_dir.is_some_and(|prev| prev.as_bytes() >= dir.path.as_bytes()) {
                 return Err(SnapshotError::BadManifest("dir-order"));
             }
-            if let Some(parent) = parent_path(&dir.path) {
-                if !dirs.contains(parent) {
-                    return Err(SnapshotError::BadManifest("dir-parent"));
-                }
+            if let Some(parent) = parent_path(&dir.path)
+                && !dirs.contains(parent)
+            {
+                return Err(SnapshotError::BadManifest("dir-parent"));
             }
             dirs.insert(dir.path.as_str());
             prev_dir = Some(&dir.path);
@@ -247,10 +247,10 @@ impl Manifest {
             if dirs.contains(file.path.as_str()) {
                 return Err(SnapshotError::BadManifest("file-dir-clash"));
             }
-            if let Some(parent) = parent_path(&file.path) {
-                if !dirs.contains(parent) {
-                    return Err(SnapshotError::BadManifest("file-parent"));
-                }
+            if let Some(parent) = parent_path(&file.path)
+                && !dirs.contains(parent)
+            {
+                return Err(SnapshotError::BadManifest("file-parent"));
             }
             if file.size > MAX_FILE_BYTES {
                 return Err(SnapshotError::TooLarge("file"));

@@ -75,12 +75,22 @@ pub trait UnwindContext {
     fn read_memory(&self, address: u64, out: &mut [u8]) -> bool;
 }
 
+/// CIE 里记的人格函数位置。`indirect` 为真时那个地址放的是函数指针；
+/// `func_relative` 为真时 `location` 是相对 FDE 起始地址的原始偏移。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersonalityRef {
+    pub location: u64,
+    pub indirect: bool,
+    pub func_relative: bool,
+}
+
 /// 某个 pc 落在 FDE 里的那一行展开规则。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameRow {
     pub initial_location: u64,
     pub address_range: u64,
     pub lsda: Option<u64>,
+    pub personality: Option<PersonalityRef>,
     pub return_register: u16,
     pub ra_signed: bool,
     pub cfa: CfaRule,
@@ -163,6 +173,8 @@ pub struct UnwindTable<'a> {
     hdr_vaddr: u64,
     eh_frame_vaddr: u64,
     text_base: u64,
+    vaddr_start: u64,
+    vaddr_end: u64,
     entries: Vec<FdeIndex>,
 }
 
@@ -179,6 +191,7 @@ struct Cie {
     return_register: u16,
     fde_encoding: u8,
     lsda_encoding: Option<u8>,
+    personality: Option<PersonalityRef>,
     has_z: bool,
     initial: CfiState,
 }
@@ -204,6 +217,7 @@ impl Default for CfiState {
 struct Bases {
     hdr_vaddr: Option<u64>,
     text_base: u64,
+    func_base: Option<u64>,
 }
 
 impl<'a> UnwindTable<'a> {
@@ -246,9 +260,20 @@ impl<'a> UnwindTable<'a> {
         let fde_count_enc = hdr_slice[2];
         let table_enc = hdr_slice[3];
         let hdr_vaddr = header.vaddr;
+        let mut vaddr_start = u64::MAX;
+        let mut vaddr_end = 0u64;
+        for ph in image.load_segments() {
+            vaddr_start = vaddr_start.min(ph.vaddr);
+            let end = ph.vaddr.checked_add(ph.memsz).ok_or(ElfError::Overflow)?;
+            vaddr_end = vaddr_end.max(end);
+        }
+        if vaddr_start == u64::MAX {
+            return Err(ElfError::BadUnwind("没有可装载段"));
+        }
         let bases = Bases {
             hdr_vaddr: Some(hdr_vaddr),
             text_base,
+            func_base: None,
         };
         let mut pos = 4usize;
 
@@ -281,10 +306,10 @@ impl<'a> UnwindTable<'a> {
                 Some((_, true)) => return Err(ElfError::BadUnwind("FDE 地址不能间接")),
                 None => return Err(ElfError::BadUnwind("FDE 表缺指针")),
             };
-            if let Some(previous) = last_pc {
-                if pc < previous {
-                    return Err(ElfError::BadUnwind("FDE 表没排序"));
-                }
+            if let Some(previous) = last_pc
+                && pc < previous
+            {
+                return Err(ElfError::BadUnwind("FDE 表没排序"));
             }
             last_pc = Some(pc);
             entries.push(FdeIndex { pc, fde });
@@ -296,6 +321,8 @@ impl<'a> UnwindTable<'a> {
             hdr_vaddr,
             eh_frame_vaddr,
             text_base,
+            vaddr_start,
+            vaddr_end,
             entries,
         })
     }
@@ -303,6 +330,42 @@ impl<'a> UnwindTable<'a> {
     #[must_use]
     pub fn fde_count(&self) -> usize {
         self.entries.len()
+    }
+
+    /// 镜像虚拟地址范围（[start, end)）。
+    #[must_use]
+    pub fn vaddr_range(&self) -> (u64, u64) {
+        (self.vaddr_start, self.vaddr_end)
+    }
+
+    /// 这个虚拟地址是不是真落在可执行段里，不把段之间的空洞算进来。
+    #[must_use]
+    pub fn contains_code(&self, vaddr: u64) -> bool {
+        self.phdrs.iter().any(|ph| {
+            ph.is_load() && ph.is_executable() && vaddr >= ph.vaddr && vaddr - ph.vaddr < ph.memsz
+        })
+    }
+
+    #[must_use]
+    pub fn text_base(&self) -> u64 {
+        self.text_base
+    }
+
+    /// 读镜像里某个虚拟地址的头 4 个字节，用来看 BTI 落点。
+    pub fn first_instruction(&self, vaddr: u64) -> Result<u32, ElfError> {
+        let slice = slice_from_vaddr(self.bytes, &self.phdrs, vaddr)?;
+        let bytes = slice
+            .get(..4)
+            .ok_or(ElfError::BadUnwind("代码不够一条指令"))?;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    /// 解这一帧的 LSDA；没有 LSDA 返回 `None`。
+    pub fn parse_lsda(&self, row: &FrameRow) -> Result<Option<crate::eh::Lsda<'a>>, ElfError> {
+        let Some(vaddr) = row.lsda else {
+            return Ok(None);
+        };
+        crate::eh::parse_lsda(self.bytes, &self.phdrs, vaddr, self.text_base, row)
     }
 
     /// 找 `pc` 那行的规则。`pc` 是镜像里的虚拟地址，不减装载偏移。
@@ -330,9 +393,10 @@ impl<'a> UnwindTable<'a> {
             return Err(ElfError::BadUnwind("CIE 指针不对"));
         }
         let cie_vaddr = id_vaddr - cie_offset;
-        let bases = Bases {
+        let mut bases = Bases {
             hdr_vaddr: Some(self.hdr_vaddr),
             text_base: self.text_base,
+            func_base: None,
         };
         let cie = parse_cie(self.bytes, &self.phdrs, cie_vaddr, &bases)?;
 
@@ -343,6 +407,7 @@ impl<'a> UnwindTable<'a> {
         if indirect {
             return Err(ElfError::BadUnwind("FDE 起始地址不能间接"));
         }
+        bases.func_base = Some(initial_location);
         let range = decode_range(tail, &mut pos, cie.fde_encoding & 0x0f)?;
         let range_end = initial_location
             .checked_add(range)
@@ -360,15 +425,15 @@ impl<'a> UnwindTable<'a> {
             if aug_end > record_end {
                 return Err(ElfError::BadUnwind("FDE 增强段越界"));
             }
-            if aug_len_usize > 0 {
-                if let Some(encoding) = cie.lsda_encoding {
-                    match decode_pointer(tail, &mut pos, encoding, fde_vaddr, &bases)? {
-                        Some((_, true)) => {
-                            return Err(ElfError::BadUnwind("LSDA 指针不能间接"));
-                        }
-                        Some((value, false)) => lsda = Some(value),
-                        None => {}
+            if aug_len_usize > 0
+                && let Some(encoding) = cie.lsda_encoding
+            {
+                match decode_pointer(tail, &mut pos, encoding, fde_vaddr, &bases)? {
+                    Some((_, true)) => {
+                        return Err(ElfError::BadUnwind("LSDA 指针不能间接"));
                     }
+                    Some((0, false)) | None => {}
+                    Some((value, false)) => lsda = Some(value),
                 }
             }
             pos = aug_end;
@@ -396,6 +461,7 @@ impl<'a> UnwindTable<'a> {
             initial_location,
             address_range: range,
             lsda,
+            personality: cie.personality,
             return_register: cie.return_register,
             ra_signed: state.ra_signed,
             cfa: state.cfa,
@@ -465,6 +531,7 @@ fn parse_cie(
     let has_z = augmentation.first() == Some(&b'z');
     let mut fde_encoding = DW_EH_PE_ABSPTR;
     let mut lsda_encoding = None;
+    let mut personality = None;
     if has_z {
         let data_len = read_uleb(tail, &mut pos)?;
         let data_len =
@@ -499,8 +566,16 @@ fn parse_cie(
                 }
                 b'P' => {
                     let encoding = take_u8(data, &mut at)?;
-                    // 人格指针的间接引用留给运行时，这里只把编码占位读对。
-                    let _ = decode_pointer(data, &mut at, encoding, data_vaddr, bases)?;
+                    if let Some((location, indirect)) =
+                        decode_personality(data, &mut at, encoding, data_vaddr, bases)?
+                        && location != 0
+                    {
+                        personality = Some(PersonalityRef {
+                            location,
+                            indirect,
+                            func_relative: encoding & 0x70 == DW_EH_PE_FUNCREL,
+                        });
+                    }
                 }
                 b'S' => {}
                 _ => return Err(ElfError::UnsupportedUnwind("CIE 增强字符")),
@@ -528,6 +603,7 @@ fn parse_cie(
         return_register,
         fde_encoding,
         lsda_encoding,
+        personality,
         has_z,
         initial: CfiState::default(),
     };
@@ -598,10 +674,10 @@ fn run_cfi(
                     if indirect {
                         return Err(ElfError::BadUnwind("set_loc 不能间接"));
                     }
-                    if let Some(pc) = target {
-                        if pc < new_loc {
-                            return Ok(());
-                        }
+                    if let Some(pc) = target
+                        && pc < new_loc
+                    {
+                        return Ok(());
                     }
                     loc = new_loc;
                 }
@@ -782,10 +858,10 @@ fn run_cfi(
 
 fn advance_location(loc: &mut u64, delta: u64, target: Option<u64>) -> Result<bool, ElfError> {
     let new_loc = loc.checked_add(delta).ok_or(ElfError::Overflow)?;
-    if let Some(pc) = target {
-        if pc < new_loc {
-            return Ok(true);
-        }
+    if let Some(pc) = target
+        && pc < new_loc
+    {
+        return Ok(true);
     }
     *loc = new_loc;
     Ok(false)
@@ -880,6 +956,25 @@ fn decode_range(slice: &[u8], pos: &mut usize, format: u8) -> Result<u64, ElfErr
     }
 }
 
+fn decode_personality(
+    slice: &[u8],
+    pos: &mut usize,
+    encoding: u8,
+    section_vaddr: u64,
+    bases: &Bases,
+) -> Result<Option<(u64, bool)>, ElfError> {
+    if encoding & 0x70 == DW_EH_PE_FUNCREL {
+        // CIE 在 FDE 之前解，函数基址还没拿到，先留原始偏移。
+        let zero_base = Bases {
+            func_base: Some(0),
+            ..*bases
+        };
+        decode_pointer(slice, pos, encoding, section_vaddr, &zero_base)
+    } else {
+        decode_pointer(slice, pos, encoding, section_vaddr, bases)
+    }
+}
+
 fn decode_pointer(
     slice: &[u8],
     pos: &mut usize,
@@ -907,21 +1002,30 @@ fn decode_pointer(
     let field_vaddr = slice_vaddr
         .checked_add(u64::try_from(start).map_err(|_| ElfError::Overflow)?)
         .ok_or(ElfError::Overflow)?;
-    let value = match encoding & 0x70 {
-        0x00 => raw,
-        DW_EH_PE_PCREL => field_vaddr.wrapping_add(raw),
-        DW_EH_PE_TEXTREL => bases.text_base.wrapping_add(raw),
-        DW_EH_PE_DATAREL => bases
-            .hdr_vaddr
-            .ok_or(ElfError::BadUnwind("datarel 没有基址"))?
-            .wrapping_add(raw),
-        DW_EH_PE_FUNCREL => return Err(ElfError::UnsupportedUnwind("funcrel 指针")),
-        _ => return Err(ElfError::BadUnwind("指针应用方式")),
+    // 空指针就是空指针，别拿它去加基址。
+    let value = if raw == 0 {
+        0
+    } else {
+        match encoding & 0x70 {
+            0x00 => raw,
+            DW_EH_PE_PCREL => field_vaddr.wrapping_add(raw),
+            DW_EH_PE_TEXTREL => bases.text_base.wrapping_add(raw),
+            DW_EH_PE_DATAREL => bases
+                .hdr_vaddr
+                .ok_or(ElfError::BadUnwind("datarel 没有基址"))?
+                .wrapping_add(raw),
+            DW_EH_PE_FUNCREL => bases
+                .func_base
+                .ok_or(ElfError::BadUnwind("funcrel 没有函数基址"))?
+                .wrapping_add(raw),
+            _ => return Err(ElfError::BadUnwind("指针应用方式")),
+        }
     };
-    Ok(Some((value, encoding & DW_EH_PE_INDIRECT != 0)))
+    let indirect = value != 0 && encoding & DW_EH_PE_INDIRECT != 0;
+    Ok(Some((value, indirect)))
 }
 
-fn slice_from_vaddr<'a>(
+pub(crate) fn slice_from_vaddr<'a>(
     bytes: &'a [u8],
     phdrs: &[ProgramHeader],
     vaddr: u64,
@@ -1232,7 +1336,13 @@ fn eval_expression(bytes: &[u8], context: &dyn UnwindContext) -> Result<u64, Elf
             0x30..=0x4f => {
                 push(&mut stack, u64::from(op - 0x30))?;
             }
-            0x50..=0x6f => return Err(ElfError::UnsupportedUnwind("DW_OP_reg")),
+            0x50..=0x6f => {
+                let register = u16::from(op - 0x50);
+                let value = context
+                    .register(register)
+                    .ok_or(ElfError::BadUnwind("表达式寄存器没有值"))?;
+                push(&mut stack, value)?;
+            }
             0x70..=0x8f => {
                 let register = u16::from(op - 0x70);
                 let offset = read_sleb(bytes, &mut pos)?;
@@ -1241,7 +1351,15 @@ fn eval_expression(bytes: &[u8], context: &dyn UnwindContext) -> Result<u64, Elf
                     .ok_or(ElfError::BadUnwind("表达式寄存器没有值"))?;
                 push(&mut stack, base.wrapping_add(offset as u64))?;
             }
-            0x90 => return Err(ElfError::UnsupportedUnwind("DW_OP_regx")),
+            0x90 => {
+                let register = read_uleb(bytes, &mut pos)?;
+                let register = u16::try_from(register)
+                    .map_err(|_| ElfError::BadUnwind("表达式寄存器号太大"))?;
+                let value = context
+                    .register(register)
+                    .ok_or(ElfError::BadUnwind("表达式寄存器没有值"))?;
+                push(&mut stack, value)?;
+            }
             0x92 => {
                 let register = read_uleb(bytes, &mut pos)?;
                 let register = u16::try_from(register)
@@ -1252,6 +1370,7 @@ fn eval_expression(bytes: &[u8], context: &dyn UnwindContext) -> Result<u64, Elf
                     .ok_or(ElfError::BadUnwind("表达式寄存器没有值"))?;
                 push(&mut stack, base.wrapping_add(offset as u64))?;
             }
+            0x96 => {}
             _ => return Err(ElfError::UnsupportedUnwind("DWARF 表达式")),
         }
     }

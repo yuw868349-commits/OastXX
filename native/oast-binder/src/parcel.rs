@@ -226,8 +226,10 @@ impl<'a> ParcelReader<'a> {
 
         let mut text = String::with_capacity(byte_len / 2);
         let units = raw[..byte_len - 2]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]));
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c));
         for decoded in char::decode_utf16(units) {
             text.push(decoded.map_err(|_| ParcelError::BadUtf16)?);
         }
@@ -396,8 +398,10 @@ pub fn patch_string_in_place(
 fn decode_utf16(raw: &[u8]) -> Result<String, ParcelError> {
     let mut text = String::with_capacity(raw.len() / 2);
     let units = raw
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]));
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c));
     for decoded in char::decode_utf16(units) {
         text.push(decoded.map_err(|_| ParcelError::BadUtf16)?);
     }

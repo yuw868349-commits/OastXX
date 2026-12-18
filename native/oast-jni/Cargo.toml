@@ -6,7 +6,16 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "JNI 字符串和数组的小工具"
+description = "宿主和 Rust 核心之间的 JNI 桥"
+
+[lib]
+name = "oastxx"
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 jni.workspace = true
+oast-core = { path = "../oast-core" }
+oast-store = { path = "../oast-store" }
+oast-sys = { path = "../oast-sys" }
+oast-vfs = { path = "../oast-vfs" }
+serde_json.workspace = true

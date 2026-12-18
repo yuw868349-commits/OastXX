@@ -285,21 +285,21 @@ impl NetworkProfile {
         if self.wifi_enabled && self.ssid.as_deref().is_none_or(str::is_empty) {
             return Err(CoreError::BadNetwork("ssid"));
         }
-        if let Some(bssid) = &self.bssid {
-            if !is_colon_hex(bssid, 6) {
-                return Err(CoreError::BadNetwork("bssid"));
-            }
+        if let Some(bssid) = &self.bssid
+            && !is_colon_hex(bssid, 6)
+        {
+            return Err(CoreError::BadNetwork("bssid"));
         }
-        if let Some(mac) = &self.mac_address {
-            if !is_colon_hex(mac, 6) {
-                return Err(CoreError::BadNetwork("mac_address"));
-            }
+        if let Some(mac) = &self.mac_address
+            && !is_colon_hex(mac, 6)
+        {
+            return Err(CoreError::BadNetwork("mac_address"));
         }
         for (name, addr) in [("ipv4", &self.ipv4), ("dns1", &self.dns1)] {
-            if let Some(addr) = addr {
-                if Ipv4Addr::from_str(addr).is_err() {
-                    return Err(CoreError::BadNetwork(name));
-                }
+            if let Some(addr) = addr
+                && Ipv4Addr::from_str(addr).is_err()
+            {
+                return Err(CoreError::BadNetwork(name));
             }
         }
         Ok(())

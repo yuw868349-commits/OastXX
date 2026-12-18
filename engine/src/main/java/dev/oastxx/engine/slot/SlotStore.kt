@@ -1,131 +1,126 @@
 package dev.oastxx.engine.slot
 
 import android.content.Context
+import dev.oastxx.engine.jni.NativeStateStore
+import dev.oastxx.engine.jni.OastNative
+import dev.oastxx.engine.pool.PoolStore
+import dev.oastxx.engine.takeCodePoints
 import org.json.JSONArray
-import org.json.JSONObject
 import java.io.File
-import java.nio.file.AtomicMoveNotSupportedException
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 
 /**
  * 分身档案的落盘处。
  *
- * 只有一份 JSON，写入走临时文件加原子改名，半截文件不会顶掉旧档。
+ * 真正的表在 state.db，由 Rust 的 oast-store 管；这里只是 JNI 外面的薄薄一层。
+ * 建档时顺手把 World State 一起备好，启动时不用再补。
  */
 class SlotStore(context: Context) {
-    private val dir = File(context.filesDir, "oast")
-    private val file = File(dir, "slots.json")
-    private val lock = Any()
+    private val appContext = context.applicationContext
 
-    fun list(): List<SlotProfile> = synchronized(lock) { readLocked() }
+    private fun handle(): Long = NativeStateStore.handle(appContext)
+
+    fun list(): List<SlotProfile> {
+        val text = OastNative.nativeListSlots(handle())
+        return parseSlots(text)
+    }
 
     fun create(
         packageName: String,
         label: String,
         apkSha256: String? = null,
         nowMs: Long = System.currentTimeMillis(),
-    ): SlotProfile? = synchronized(lock) {
+    ): SlotProfile? {
         if (apkSha256 != null) {
             require(SHA256_PATTERN.matches(apkSha256)) { "APK 指纹不对" }
         }
-        val current = readLocked()
-        val used = current.mapTo(HashSet()) { it.id.raw }
-        val next = (1..SlotId.MAX).firstOrNull { it !in used } ?: return@synchronized null
-        val cleanLabel = label.trim().take(64).ifEmpty { packageName }
-        val profile = SlotProfile(
-            id = SlotId(next),
+        val cleanLabel = label.trim().takeCodePoints(64).ifEmpty { packageName }
+        val rawId = OastNative.nativeCreateSlot(
+            handle(),
+            packageName,
+            cleanLabel,
+            apkSha256 ?: "",
+            nowMs,
+        )
+        if (rawId == 0) return null
+
+        try {
+            clearSlotFiles(appContext, rawId)
+            ensureWorldRaw(rawId, nowMs)
+        } catch (t: Throwable) {
+            runCatching { OastNative.nativeRemoveSlot(handle(), rawId) }
+            throw t
+        }
+        return SlotProfile(
+            id = SlotId(rawId),
             packageName = packageName,
             label = cleanLabel,
             createdAtMs = nowMs,
             apkSha256 = apkSha256,
         )
-        writeLocked(current + profile)
-        profile
     }
 
-    fun rename(id: SlotId, label: String): Boolean = synchronized(lock) {
-        val cleanLabel = label.trim().take(64)
-        if (cleanLabel.isEmpty()) return@synchronized false
-        val current = readLocked()
-        var changed = false
-        val next = current.map {
-            if (it.id == id && it.label != cleanLabel) {
-                changed = true
-                it.copy(label = cleanLabel)
-            } else {
-                it
-            }
+    /** 老槽位缺世界档案时补一份；已经有了就原样读回。 */
+    fun ensureWorld(slot: SlotProfile, nowMs: Long = System.currentTimeMillis()) {
+        ensureWorldRaw(slot.id.raw, nowMs)
+    }
+
+    private fun ensureWorldRaw(slotId: Int, nowMs: Long) {
+        val host = HostProfile.json(appContext)
+        val seed = IdentitySeedStore.seed(appContext)
+        OastNative.nativeEnsureWorld(handle(), slotId, host, seed, nowMs)
+    }
+
+    fun rename(id: SlotId, label: String): Boolean {
+        val cleanLabel = label.trim().takeCodePoints(64)
+        if (cleanLabel.isEmpty()) return false
+        return OastNative.nativeRenameSlot(handle(), id.raw, cleanLabel)
+    }
+
+    fun setEnabled(id: SlotId, enabled: Boolean): Boolean =
+        OastNative.nativeSetSlotEnabled(handle(), id.raw, enabled)
+
+    fun remove(id: SlotId): Boolean {
+        if (!OastNative.nativeRemoveSlot(handle(), id.raw)) return false
+        runCatching { PoolStore(appContext).releaseSlot(id.raw) }
+        runCatching { clearSlotFiles(appContext, id.raw) }
+        return true
+    }
+
+    private fun clearSlotFiles(context: Context, slotId: Int) {
+        val slotRoot = File(context.filesDir, "oast/slots/$slotId")
+        if (slotRoot.exists() && !slotRoot.deleteRecursively()) {
+            throw IllegalStateException("分身 $slotId 的旧数据清不掉")
         }
-        if (changed) writeLocked(next)
-        changed
-    }
-
-    fun remove(id: SlotId): Boolean = synchronized(lock) {
-        val current = readLocked()
-        val next = current.filterNot { it.id == id }
-        if (next.size == current.size) {
-            false
-        } else {
-            writeLocked(next)
-            true
+        val externalBase = context.getExternalFilesDir(null) ?: return
+        val external = File(externalBase, "oast/slots/$slotId")
+        if (external.exists() && !external.deleteRecursively()) {
+            throw IllegalStateException("分身 $slotId 的外部数据清不掉")
         }
     }
 
-    private fun readLocked(): List<SlotProfile> {
-        if (!file.isFile) return emptyList()
-        val text = runCatching { file.readText() }.getOrNull() ?: return emptyList()
-        val array = runCatching { JSONArray(text) }.getOrNull() ?: return emptyList()
-
+    private fun parseSlots(text: String): List<SlotProfile> {
+        val array = JSONArray(text)
         val out = ArrayList<SlotProfile>(array.length())
         for (i in 0 until array.length()) {
             val obj = array.optJSONObject(i) ?: continue
             val rawId = obj.optInt("id", -1)
             val pkg = obj.optString("package", "")
             if (rawId !in 1..SlotId.MAX || pkg.isEmpty()) continue
+            val sha = if (obj.isNull("apk_sha256")) {
+                null
+            } else {
+                obj.optString("apk_sha256", "").takeIf { SHA256_PATTERN.matches(it) }
+            }
             out += SlotProfile(
                 id = SlotId(rawId),
                 packageName = pkg,
                 label = obj.optString("label", pkg).ifEmpty { pkg },
-                createdAtMs = obj.optLong("createdAtMs", 0L),
+                createdAtMs = obj.optLong("created_at_ms", 0L),
                 enabled = obj.optBoolean("enabled", true),
-                apkSha256 = obj.optString("apkSha256", "")
-                    .takeIf { SHA256_PATTERN.matches(it) },
+                apkSha256 = sha,
             )
         }
         return out.sortedBy { it.id.raw }
-    }
-
-    private fun writeLocked(slots: List<SlotProfile>) {
-        if (!dir.isDirectory && !dir.mkdirs()) {
-            throw IllegalStateException("建不了数据目录：${dir.absolutePath}")
-        }
-        val array = JSONArray()
-        for (slot in slots) {
-            array.put(
-                JSONObject()
-                    .put("id", slot.id.raw)
-                    .put("package", slot.packageName)
-                    .put("label", slot.label)
-                    .put("createdAtMs", slot.createdAtMs)
-                    .put("enabled", slot.enabled)
-                    .apply {
-                        slot.apkSha256?.let { put("apkSha256", it) }
-                    },
-            )
-        }
-        val temp = File(dir, "slots.json.tmp")
-        temp.writeText(array.toString())
-        try {
-            Files.move(
-                temp.toPath(),
-                file.toPath(),
-                StandardCopyOption.REPLACE_EXISTING,
-                StandardCopyOption.ATOMIC_MOVE,
-            )
-        } catch (_: AtomicMoveNotSupportedException) {
-            Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
-        }
     }
 
     private companion object {

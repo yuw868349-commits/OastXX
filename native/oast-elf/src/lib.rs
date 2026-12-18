@@ -5,21 +5,33 @@
 
 use thiserror::Error;
 
+mod eh;
 mod linkage;
 mod linker;
 mod mapper;
+mod properties;
 mod relocate;
+mod stack;
 mod tls;
 mod unwind;
 
+pub use eh::{
+    Action, CallSite, JumpContext, LandingPad, Lsda, Personality, ThrownException, TypeContext,
+    TypeMatcher, enter_landing_pad,
+};
 pub use linkage::{Linkage, RelocKind, Relocation, Symbol, TlsInfo};
 pub use linker::{
     HostSymbol, HostSymbols, ImageId, ImageInfo, LibrarySource, LinkError, Linker, RunReport,
 };
 pub use mapper::MappedImage;
+pub use properties::{BranchKind, ElfProperties, bti_target_ok};
 pub use relocate::{RelocateReport, RelocationContext, SymbolValue};
+pub use stack::{
+    Frame, REG_LR, REG_PC, REG_SP, Registers, StackMemory, StackWalker, UnwindImage,
+    strip_pointer_auth,
+};
 pub use tls::{TlsLayout, TlsModule};
-pub use unwind::{CfaRule, FrameRow, RegisterRule, UnwindContext, UnwindTable};
+pub use unwind::{CfaRule, FrameRow, PersonalityRef, RegisterRule, UnwindContext, UnwindTable};
 
 pub const PT_LOAD: u32 = 1;
 pub const PT_DYNAMIC: u32 = 2;

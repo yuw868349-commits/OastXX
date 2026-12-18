@@ -2,7 +2,7 @@
 
 ## 需要
 
-- Rust stable 1.85 或更高
+- Rust stable 1.88 或更高
 - Android SDK：platform 36、build-tools 36
 - Android NDK r27 或更高
 - JDK 17
@@ -16,7 +16,7 @@ cargo build --workspace --release --target aarch64-linux-android
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-NDK 路径通过 `ANDROID_NDK_HOME` 给出。链接参数在接入 NDK 后由 `.cargo/config.toml` 提供。
+NDK 路径通过 `ANDROID_NDK_HOME` 给出，`oast-jni` 产出的 `liboastxx.so` 在 `native/target/aarch64-linux-android/release/`。宿主 Gradle 的 `stageOastNative` 会把它复制进 `arm64-v8a`；还没编原生库时宿主仍能编译，只会警告少库。
 
 ## 宿主
 
@@ -31,6 +31,8 @@ gradle wrapper --gradle-version 8.13
 ```
 
 ## 生成器
+
+`:app` 构建时由 `generateOastStubs` 自动生成占位源码和清单，口径和 `oast-stubgen` 一致；命令行只用来单独查看清单：
 
 ```sh
 cargo run -p oast-stubgen -- --out build/stubs.xml
