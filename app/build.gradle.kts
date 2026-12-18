@@ -150,8 +150,8 @@ android {
         applicationId = "dev.oastxx.app"
         minSdk = 35
         targetSdk = 36
-        versionCode = 12
-        versionName = "0.2.1"
+        versionCode = 16
+        versionName = "0.2.5"
         ndk {
             abiFilters += "arm64-v8a"
         }

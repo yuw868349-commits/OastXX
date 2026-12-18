@@ -35,6 +35,13 @@ class VirtualEnvironment private constructor(
     val instrumentation: Instrumentation,
 ) {
     companion object {
+        @Volatile
+        private var live: VirtualEnvironment? = null
+
+        /** 已经搭到一半或完全搭好的环境；Application.onCreate 里回头查自己的 Provider 时靠它。 */
+        internal fun current(spec: LaunchSpec): VirtualEnvironment? =
+            live?.takeIf { it.spec.token == spec.token }
+
         internal fun open(host: Context, spec: LaunchSpec): VirtualEnvironment {
             if (spec.launchActivity.isEmpty()) {
                 throw VirtualLoadException("清单里没找到入口 Activity")
@@ -44,6 +51,7 @@ class VirtualEnvironment private constructor(
                 throw VirtualLoadException(HiddenApi.failureMessage())
             }
             ActivityTaskRouter.install(spec)
+            ActivityManagerRouter.install(spec, host)
             val apk = WorkerState.apk ?: throw VirtualLoadException("安装包还没落到槽位里")
             val apkPath = apk.basePath
             val splits = apk.splitPaths
@@ -91,7 +99,7 @@ class VirtualEnvironment private constructor(
                     realInfo != null -> realInfo.targetSdkVersion
                     else -> hostInfo.targetSdkVersion
                 }
-                metaData = realInfo?.metaData
+                metaData = VirtualProviders.metaBundle(spec.appMetaData) ?: realInfo?.metaData
             }
             val activityInfo = ActivityInfo().apply {
                 packageName = spec.packageName
@@ -114,6 +122,7 @@ class VirtualEnvironment private constructor(
                 appInfo,
                 activityInfo,
                 resources,
+                VirtualProviders.infos(spec, appInfo),
             )
             val context = VirtualContext(
                 host,
@@ -136,12 +145,7 @@ class VirtualEnvironment private constructor(
                 )
             }
             context.virtualApplication = application
-            try {
-                instrumentation.callApplicationOnCreate(application)
-            } catch (t: Throwable) {
-                throw VirtualLoadException("Application.onCreate 出错（${brief(t)}）", t)
-            }
-            return VirtualEnvironment(
+            val environment = VirtualEnvironment(
                 spec = spec,
                 resources = resources,
                 classLoader = loader,
@@ -150,6 +154,21 @@ class VirtualEnvironment private constructor(
                 activityInfo = activityInfo,
                 instrumentation = instrumentation,
             )
+            // 先把环境挂出来再建 Provider：Provider.onCreate 里查自己的 Provider 能拿回这份。
+            live = environment
+            try {
+                VirtualProviders.startAll(spec, environment)
+            } catch (t: Throwable) {
+                live = null
+                throw VirtualLoadException("Provider 起不来（${brief(t)}）", t)
+            }
+            try {
+                instrumentation.callApplicationOnCreate(application)
+            } catch (t: Throwable) {
+                live = null
+                throw VirtualLoadException("Application.onCreate 出错（${brief(t)}）", t)
+            }
+            return environment
         }
 
         private fun currentInstrumentation(): Instrumentation {

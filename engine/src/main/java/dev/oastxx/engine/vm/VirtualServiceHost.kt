@@ -11,15 +11,20 @@ import java.lang.reflect.InvocationTargetException
 /**
  * 虚拟 Service 的宿主：建实例、接上框架、走生命周期。
  *
- * 环境和 Application 都来自槽位自己的那一套；onBind 原样交给虚拟 Service，
- * 它自己调 stopSelf 时会顺着宿主进程的 ActivityManager 回到系统。
+ * 环境和 Application 都来自槽位自己的那一套；虚拟 Service 拿到的 ActivityManager
+ * 已经被换成代理，stopSelf、startForeground 会顺着代理回到这里再落到占位 Service 上。
  */
 class VirtualServiceHost private constructor(
     private val environment: VirtualEnvironment,
     private val service: Service,
+    val token: IBinder,
+    private val stopHost: (Int) -> Unit,
 ) {
     private var created = false
     private var destroyed = false
+
+    @Volatile
+    var foregroundType: Int = 0
 
     fun onCreate() {
         if (created || destroyed) return
@@ -36,6 +41,22 @@ class VirtualServiceHost private constructor(
     fun onBind(intent: Intent?): IBinder? {
         if (destroyed || !created) return null
         return service.onBind(intent)
+    }
+
+    fun onUnbind(intent: Intent?): Boolean {
+        if (destroyed || !created) return false
+        return service.onUnbind(intent)
+    }
+
+    fun onRebind(intent: Intent?) {
+        if (destroyed || !created) return
+        service.onRebind(intent)
+    }
+
+    /** 虚拟 Service 调了 stopSelf，转告占位 Service 去把自己停掉。 */
+    fun requestStop(startId: Int) {
+        if (destroyed) return
+        stopHost(startId)
     }
 
     fun destroy() {
@@ -63,13 +84,15 @@ class VirtualServiceHost private constructor(
             }
         }
 
-        internal fun attach(environment: VirtualEnvironment, className: String, service: Service) {
+        /** 接上框架，返回虚拟 Service 的 token，花名册靠它认人。 */
+        internal fun attach(environment: VirtualEnvironment, className: String, service: Service): IBinder {
             val threadClass = Class.forName("android.app.ActivityThread")
             val thread = HiddenApi.method(threadClass, "currentActivityThread").invoke(null)
                 ?: throw VirtualLoadException("拿不到 ActivityThread")
             val manager = runCatching {
                 HiddenApi.method(android.app.ActivityManager::class.java, "getService").invoke(null)
             }.getOrNull()
+            val token = Binder()
             val types = arrayOf<Class<*>>(
                 Context::class.java,
                 threadClass,
@@ -82,7 +105,7 @@ class VirtualServiceHost private constructor(
                 environment.context,
                 thread,
                 className,
-                Binder(),
+                token,
                 environment.application,
                 manager,
             )
@@ -91,10 +114,15 @@ class VirtualServiceHost private constructor(
             } catch (t: InvocationTargetException) {
                 throw t.targetException ?: t
             }
+            return token
         }
 
-        internal fun wrap(environment: VirtualEnvironment, service: Service): VirtualServiceHost =
-            VirtualServiceHost(environment, service)
+        internal fun wrap(
+            environment: VirtualEnvironment,
+            service: Service,
+            token: IBinder,
+            stopHost: (Int) -> Unit,
+        ): VirtualServiceHost = VirtualServiceHost(environment, service, token, stopHost)
 
         private fun brief(t: Throwable): String =
             "${t.javaClass.simpleName}: ${t.message.orEmpty().take(140)}"

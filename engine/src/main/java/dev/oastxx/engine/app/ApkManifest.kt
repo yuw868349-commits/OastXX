@@ -17,7 +17,24 @@ data class ArchivedManifest(
     val launchTheme: Int,
     val launchSoftInputMode: Int,
     val preloadNativeLib: String = "",
+    val providers: List<ArchivedProvider> = emptyList(),
+    val appMetaData: Map<String, ArchivedMeta> = emptyMap(),
 )
+
+/** 清单里 <provider> 的声明，连同它肚子里的 meta-data。 */
+data class ArchivedProvider(
+    val name: String,
+    val authorities: List<String>,
+    val exported: Boolean,
+    val readPermission: String,
+    val writePermission: String,
+    val grantUriPermissions: Boolean,
+    val metaData: Map<String, ArchivedMeta> = emptyMap(),
+    val initOrder: Int = 0,
+)
+
+/** meta-data 的值：整数或资源 id 记在 number，字符串记在 text。 */
+data class ArchivedMeta(val text: String?, val number: Int?)
 
 class ManifestParseException(message: String) : Exception(message)
 
@@ -75,8 +92,14 @@ object ApkManifest {
             var targetSdk = 0
             var preloadNativeLib = ""
             val activities = ArrayList<ActivityEntry>()
+            val providers = ArrayList<ArchivedProvider>()
+            val applicationMeta = LinkedHashMap<String, ArchivedMeta>()
             var current: ActivityEntry? = null
+            var currentProvider: ProviderEntry? = null
             var inFilter = false
+            var depth = 0
+            var applicationDepth = 0
+            var providerDepth = 0
 
             var offset = u16(2)
             while (offset + 8 <= total) {
@@ -90,6 +113,7 @@ object ApkManifest {
                         val element = readStartElement(offset)
                         val tag = element.name
                         val attrs = element.attrs
+                        depth += 1
                         when (tag) {
                             "manifest" -> {
                                 pkg = attrs["package"]?.text.orEmpty()
@@ -100,9 +124,46 @@ object ApkManifest {
                                 targetSdk = attrs["android:targetSdkVersion"]?.intValue ?: 0
                             }
                             "application" -> {
+                                applicationDepth = depth
                                 appClass = resolveClass(pkg, attrs["android:name"]?.text.orEmpty())
                                 appTheme = attrs["android:theme"]?.intValue ?: 0
                                 preloadNativeLib = libraryName(attrs["android:zygotePreloadNativeLib"]?.text.orEmpty())
+                            }
+                            "provider" -> {
+                                providerDepth = depth
+                                currentProvider = ProviderEntry(
+                                    name = resolveClass(pkg, attrs["android:name"]?.text.orEmpty()),
+                                    authorities = attrs["android:authorities"]?.text.orEmpty()
+                                        .split(';').map { it.trim() }.filter { it.isNotEmpty() },
+                                    exported = boolOf(attrs["android:exported"]),
+                                    readPermission = attrs["android:readPermission"]?.text.orEmpty(),
+                                    writePermission = attrs["android:writePermission"]?.text.orEmpty(),
+                                    grantUriPermissions = boolOf(attrs["android:grantUriPermissions"]),
+                                    enabled = attrs["android:enabled"]?.let { boolOf(it) } ?: true,
+                                    initOrder = attrs["android:initOrder"]?.intValue ?: 0,
+                                )
+                                inFilter = false
+                            }
+                            "meta-data" -> {
+                                val key = attrs["android:name"]?.text.orEmpty()
+                                if (key.isNotEmpty()) {
+                                    val res = attrs["android:resource"]
+                                    val value = attrs["android:value"]
+                                    val meta = when {
+                                        res?.intValue != null -> ArchivedMeta(null, res.intValue)
+                                        value?.intValue != null -> ArchivedMeta(null, value.intValue)
+                                        value?.text != null -> ArchivedMeta(value.text, null)
+                                        else -> null
+                                    }
+                                    val provider = currentProvider
+                                    if (meta != null) {
+                                        if (provider != null && depth == providerDepth + 1) {
+                                            provider.metaData[key] = meta
+                                        } else if (applicationDepth > 0 && depth == applicationDepth + 1) {
+                                            applicationMeta[key] = meta
+                                        }
+                                    }
+                                }
                             }
                             "activity", "activity-alias" -> {
                                 val name = resolveClass(pkg, attrs["android:name"]?.text.orEmpty())
@@ -138,10 +199,19 @@ object ApkManifest {
                     CHUNK_END_ELEMENT -> {
                         val name = strings.getOrNull(i32(offset + 20)) ?: ""
                         if (name == "intent-filter") inFilter = false
+                        if (name == "provider") {
+                            currentProvider?.let { entry ->
+                                if (entry.enabled && entry.name.isNotEmpty() && entry.authorities.isNotEmpty()) {
+                                    providers += entry.build()
+                                }
+                            }
+                            currentProvider = null
+                        }
                         if (name == "activity" || name == "activity-alias") {
                             current?.let { activities += it }
                             current = null
                         }
+                        depth -= 1
                     }
                 }
                 offset += size
@@ -167,6 +237,32 @@ object ApkManifest {
                 launchTheme = if (chosen.theme != 0) chosen.theme else launchTarget.theme,
                 launchSoftInputMode = if (chosen.softInputMode != 0) chosen.softInputMode else launchTarget.softInputMode,
                 preloadNativeLib = preloadNativeLib,
+                providers = providers,
+                appMetaData = applicationMeta.toMap(),
+            )
+        }
+
+        private class ProviderEntry(
+            val name: String,
+            val authorities: List<String>,
+            val exported: Boolean,
+            val readPermission: String,
+            val writePermission: String,
+            val grantUriPermissions: Boolean,
+            val enabled: Boolean,
+            val initOrder: Int,
+        ) {
+            val metaData = LinkedHashMap<String, ArchivedMeta>()
+
+            fun build(): ArchivedProvider = ArchivedProvider(
+                name = name,
+                authorities = authorities,
+                exported = exported,
+                readPermission = readPermission,
+                writePermission = writePermission,
+                grantUriPermissions = grantUriPermissions,
+                metaData = metaData.toMap(),
+                initOrder = initOrder,
             )
         }
 
@@ -272,6 +368,9 @@ object ApkManifest {
             if (name.isEmpty()) throw ManifestParseException("空元素名")
             return Element(name, attrs)
         }
+
+        private fun boolOf(value: AttrValue?): Boolean =
+            if (value == null) false else value.intValue?.let { it != 0 } ?: (value.text == "true")
 
         private fun resolveClass(pkg: String, name: String): String {
             if (name.isEmpty()) return ""

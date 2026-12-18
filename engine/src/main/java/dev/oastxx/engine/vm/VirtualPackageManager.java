@@ -6,6 +6,7 @@ import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ProviderInfo;
 import android.content.pm.ResolveInfo;
 import android.content.pm.Signature;
 import android.content.pm.VersionedPackage;
@@ -32,6 +33,7 @@ final class VirtualPackageManager extends PackageManager {
     private final ActivityInfo launchInfo;
     private final Resources resources;
     private final Signature[] signatures;
+    private final java.util.List<ProviderInfo> providers;
 
     VirtualPackageManager(
             PackageManager base,
@@ -43,7 +45,8 @@ final class VirtualPackageManager extends PackageManager {
             long versionCode,
             ApplicationInfo appInfo,
             ActivityInfo launchInfo,
-            Resources resources) {
+            Resources resources,
+            java.util.List<ProviderInfo> providers) {
         this.base = base;
         this.packageName = packageName;
         this.hostPackage = hostPackage;
@@ -54,6 +57,7 @@ final class VirtualPackageManager extends PackageManager {
         this.appInfo = appInfo;
         this.launchInfo = launchInfo;
         this.resources = resources;
+        this.providers = providers;
         Signature[] found = null;
         try {
             PackageInfo host = base.getPackageInfo(hostPackage, GET_SIGNATURES);
@@ -80,6 +84,25 @@ final class VirtualPackageManager extends PackageManager {
         info.requestedPermissions = new String[0];
         info.signatures = signatures.clone();
         return info;
+    }
+
+    private ProviderInfo virtualProvider(String authority) {
+        if (authority == null) return null;
+        for (ProviderInfo provider : providers) {
+            if (provider.authority == null) continue;
+            for (String auth : provider.authority.split(";")) {
+                if (authority.equals(auth)) return new ProviderInfo(provider);
+            }
+        }
+        return null;
+    }
+
+    private ProviderInfo virtualProviderByClass(String className) {
+        if (className == null) return null;
+        for (ProviderInfo provider : providers) {
+            if (className.equals(provider.name)) return new ProviderInfo(provider);
+        }
+        return null;
     }
 
     private ActivityInfo virtualActivityInfo(String className) {
@@ -515,6 +538,8 @@ final class VirtualPackageManager extends PackageManager {
     @Override
     public android.content.pm.ProviderInfo getProviderInfo(android.content.ComponentName arg0, int arg1) throws android.content.pm.PackageManager.NameNotFoundException {
         if (arg0 != null && isMine(arg0.getPackageName())) {
+            ProviderInfo own = virtualProviderByClass(arg0.getClassName());
+            if (own != null) return own;
             throw new android.content.pm.PackageManager.NameNotFoundException(arg0.getPackageName());
         }
         return base.getProviderInfo(arg0, arg1);
@@ -618,7 +643,17 @@ final class VirtualPackageManager extends PackageManager {
 
     @Override
     public java.util.List<android.content.pm.ProviderInfo> queryContentProviders(java.lang.String arg0, int arg1, int arg2) {
-        return base.queryContentProviders(arg0, arg1, arg2);
+        java.util.List<ProviderInfo> found = base.queryContentProviders(arg0, arg1, arg2);
+        if (arg1 != Process.myUid() && !packageName.equals(arg0)) return found;
+        java.util.ArrayList<ProviderInfo> all = new java.util.ArrayList<>(
+                providers.size() + (found == null ? 0 : found.size()));
+        if (found != null) {
+            for (ProviderInfo provider : found) {
+                if (!isMine(provider.packageName)) all.add(provider);
+            }
+        }
+        for (ProviderInfo provider : providers) all.add(new ProviderInfo(provider));
+        return all;
     }
 
     @Override
@@ -658,6 +693,8 @@ final class VirtualPackageManager extends PackageManager {
 
     @Override
     public android.content.pm.ProviderInfo resolveContentProvider(java.lang.String arg0, int arg1) {
+        ProviderInfo own = virtualProvider(arg0);
+        if (own != null) return own;
         return base.resolveContentProvider(arg0, arg1);
     }
 

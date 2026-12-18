@@ -36,8 +36,7 @@ object ActivityTaskRouter {
                 throw t.targetException ?: t
             }
         }
-        val singleton = HiddenApi.field(managerClass, "IActivityTaskManagerSingleton").get(null) ?: return
-        instanceField(singleton, "mInstance").set(singleton, proxy)
+        HiddenApi.singletonInstanceField(managerClass, "IActivityTaskManagerSingleton").set(null, proxy)
         installed = true
     }
 
@@ -100,19 +99,5 @@ object ActivityTaskRouter {
     private fun virtualTarget(spec: LaunchSpec, intent: Intent): String? {
         val component = intent.component ?: return null
         return if (component.packageName == spec.packageName) component.className else null
-    }
-
-    private fun instanceField(owner: Any, name: String): java.lang.reflect.Field {
-        var type: Class<*>? = owner.javaClass
-        while (type != null) {
-            try {
-                val field = type.getDeclaredField(name)
-                field.isAccessible = true
-                return field
-            } catch (_: NoSuchFieldException) {
-                type = type.superclass
-            }
-        }
-        throw NoSuchFieldException(name)
     }
 }

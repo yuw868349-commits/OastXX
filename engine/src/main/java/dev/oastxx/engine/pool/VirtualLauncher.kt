@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Bundle
 import dev.oastxx.engine.app.ApkManifest
 import dev.oastxx.engine.slot.SlotProfile
 import dev.oastxx.engine.slot.SlotStore
@@ -52,6 +53,8 @@ object VirtualLauncher {
             versionCode = launch.versionCode,
             targetSdk = launch.targetSdk,
             preloadNativeLib = launch.preloadNativeLib,
+            providers = launch.providers,
+            appMetaData = launch.appMetaData,
         )
         return PoolStore(app).allocate(request)
     }
@@ -86,6 +89,21 @@ object VirtualLauncher {
             putExtra(EXTRA_INTENT, original)
         }
 
+    /** 虚拟 Service 要起、要绑或者要停时，交给同池占位 Service 的那张票。 */
+    fun proxyServiceIntent(spec: LaunchSpec, targetClass: String, original: Intent): Intent =
+        Intent().apply {
+            setClassName(
+                spec.hostPackage,
+                PoolLayout.serviceStubClass(spec.hostPackage, spec.pool, spec.slotId, targetClass),
+            )
+            putExtra(EXTRA_TOKEN, spec.token)
+            putExtra(EXTRA_SLOT, spec.slotId)
+            putExtra(EXTRA_POOL, spec.pool)
+            putExtra(EXTRA_LABEL, spec.label)
+            putExtra(EXTRA_SERVICE, targetClass)
+            putExtra(EXTRA_INTENT, original)
+        }
+
     private data class ApkSource(
         val path: String,
         val imported: Boolean,
@@ -102,6 +120,8 @@ object VirtualLauncher {
         val versionCode: Long,
         val targetSdk: Int,
         val preloadNativeLib: String,
+        val providers: List<ProviderSpec>,
+        val appMetaData: List<MetaEntry>,
     )
 
     private fun resolveLaunch(context: Context, slot: SlotProfile, source: ApkSource): LaunchTarget {
@@ -121,6 +141,23 @@ object VirtualLauncher {
                 versionCode = manifest.versionCode,
                 targetSdk = manifest.targetSdk,
                 preloadNativeLib = manifest.preloadNativeLib,
+                providers = manifest.providers.map { provider ->
+                    ProviderSpec(
+                        name = provider.name,
+                        authorities = provider.authorities,
+                        exported = provider.exported,
+                        readPermission = provider.readPermission,
+                        writePermission = provider.writePermission,
+                        grantUriPermissions = provider.grantUriPermissions,
+                        metaData = provider.metaData.map { (key, value) ->
+                            MetaEntry(key, value.text, value.number)
+                        },
+                        initOrder = provider.initOrder,
+                    )
+                },
+                appMetaData = manifest.appMetaData.map { (key, value) ->
+                    MetaEntry(key, value.text, value.number)
+                },
             )
         }
 
@@ -138,13 +175,35 @@ object VirtualLauncher {
 
         return try {
             val activityInfo = pm.getActivityInfo(ComponentName(pkg, launchClass), 0)
-            val appInfo = pm.getApplicationInfo(pkg, 0)
-            val pkgInfo = pm.getPackageInfo(pkg, 0)
+            val appInfo = pm.getApplicationInfo(pkg, PackageManager.GET_META_DATA)
+            val pkgInfo = pm.getPackageInfo(
+                pkg,
+                PackageManager.GET_PROVIDERS or PackageManager.GET_META_DATA,
+            )
             // 入口常挂在 activity-alias 上，真正能实例化的是 targetActivity。
             val realActivity = activityInfo.targetActivity?.takeIf { it.isNotEmpty() } ?: launchClass
             val preloadNativeLib = runCatching {
                 ApkManifest.read(File(source.path)).preloadNativeLib
             }.getOrDefault("")
+            val providers = pkgInfo.providers.orEmpty().mapNotNull { provider ->
+                val name = provider.name.orEmpty()
+                val authorities = provider.authority.orEmpty()
+                    .split(';').map { it.trim() }.filter { it.isNotEmpty() }
+                if (!provider.enabled || name.isEmpty() || authorities.isEmpty()) {
+                    null
+                } else {
+                    ProviderSpec(
+                        name = name,
+                        authorities = authorities,
+                        exported = provider.exported,
+                        readPermission = provider.readPermission.orEmpty(),
+                        writePermission = provider.writePermission.orEmpty(),
+                        grantUriPermissions = provider.grantUriPermissions,
+                        metaData = metaOf(provider.metaData),
+                        initOrder = provider.initOrder,
+                    )
+                }
+            }
             LaunchTarget(
                 activity = realActivity,
                 theme = activityInfo.theme,
@@ -155,12 +214,27 @@ object VirtualLauncher {
                 versionCode = pkgInfo.longVersionCode,
                 targetSdk = appInfo.targetSdkVersion,
                 preloadNativeLib = preloadNativeLib,
+                providers = providers,
+                appMetaData = metaOf(appInfo.metaData),
             )
         } catch (e: PackageManager.NameNotFoundException) {
             throw LaunchException("应用信息读不到，可能刚被卸载")
         } catch (e: Exception) {
             throw LaunchException("读入口信息失败：${e.message ?: "未知错误"}")
         }
+    }
+
+    private fun metaOf(bundle: Bundle?): List<MetaEntry> {
+        if (bundle == null) return emptyList()
+        val out = ArrayList<MetaEntry>()
+        for (key in bundle.keySet()) {
+            when (val value = bundle.get(key)) {
+                is Int -> out += MetaEntry(key, null, value)
+                is Boolean -> out += MetaEntry(key, null, if (value) 1 else 0)
+                is String -> out += MetaEntry(key, value, null)
+            }
+        }
+        return out
     }
 
     private fun resolveApk(context: Context, slot: SlotProfile): ApkSource {

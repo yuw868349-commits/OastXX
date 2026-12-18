@@ -45,10 +45,17 @@ object PoolLayout {
         return "$hostPackage.p.a%04d".format(index)
     }
 
-    fun serviceStubClass(hostPackage: String, pool: Int, slotId: Int): String {
+    /**
+     * 按槽位和虚拟 Service 的类名挑占位 Service。
+     *
+     * 同一个池里每个虚拟 Service 尽量落在不同的占位类上，类名哈希进 32 条泳道，
+     * 撞车了也不要紧：占位 Service 按虚拟类名分账，只是共用同一个系统实例。
+     */
+    fun serviceStubClass(hostPackage: String, pool: Int, slotId: Int, className: String): String {
         require(pool in 0 until COUNT) { "进程池编号不对：$pool" }
+        require(slotId in 1..64) { "槽位编号不对：$slotId" }
         val lanes = SERVICE_COUNT / COUNT
-        val lane = Math.floorMod(slotId - 1, lanes)
+        val lane = Math.floorMod(className.hashCode(), lanes)
         val index = pool + COUNT * lane
         return "$hostPackage.p.s%04d".format(index)
     }

@@ -53,6 +53,27 @@ object HiddenApi {
     fun constructor(clazz: Class<*>, vararg parameters: Class<*>) =
         clazz.getDeclaredConstructor(*parameters).also { it.isAccessible = true }
 
+    /** 顺着类继承链找实例字段，框架里的字段常藏在父类。 */
+    fun instanceField(owner: Any, name: String): Field {
+        var type: Class<*>? = owner.javaClass
+        while (type != null) {
+            try {
+                val field = type.getDeclaredField(name)
+                field.isAccessible = true
+                return field
+            } catch (_: NoSuchFieldException) {
+                type = type.superclass
+            }
+        }
+        throw NoSuchFieldException(name)
+    }
+
+    /** 系统 `Singleton` 壳里的 mInstance 字段，拿到后 set(null, 新对象) 就能换掉单例。 */
+    fun singletonInstanceField(owner: Class<*>, name: String): Field {
+        val singleton = field(owner, name).get(null) ?: throw NoSuchFieldException(name)
+        return instanceField(singleton, "mInstance")
+    }
+
     private fun exemptFromJava() {
         val forName = Class::class.java.getDeclaredMethod("forName", String::class.java)
         val classArray = java.lang.reflect.Array.newInstance(Class::class.java, 0).javaClass
