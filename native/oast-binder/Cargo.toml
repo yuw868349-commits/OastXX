@@ -6,7 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Parcel 编解码和 binder 事务常量"
+description = "binder 事务转发、Parcel 改写和对象池"
 
 [dependencies]
 thiserror.workspace = true
+oast-core = { path = "../oast-core" }

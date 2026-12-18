@@ -5,6 +5,19 @@
 
 use thiserror::Error;
 
+mod exec;
+mod gate;
+mod ledger;
+mod mem;
+mod runtime;
+mod trap;
+
+pub use exec::ExecHelper;
+pub use gate::GatePage;
+pub use mem::{GateBackend, SyscallBackend, UserMemory};
+pub use runtime::{RuntimeError, RuntimeStats, SyscallRuntime};
+pub use trap::install_runtime;
+
 /// `AUDIT_ARCH_AARCH64`，小端。
 pub const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
 pub const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
@@ -14,11 +27,14 @@ pub const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 pub const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
 
 const BPF_LD_W_ABS: u16 = 0x20;
+const BPF_ALU_AND_K: u16 = 0x54;
 const BPF_JMP_JEQ_K: u16 = 0x15;
 const BPF_RET_K: u16 = 0x06;
 
 const OFF_NR: u32 = 0;
 const OFF_ARCH: u32 = 4;
+const OFF_IP_LO: u32 = 8;
+const OFF_IP_HI: u32 = 12;
 
 /// Linux `struct sock_filter`。
 #[repr(C)]
@@ -51,6 +67,31 @@ pub enum SeccompError {
 
     #[error("内核没收这条过滤规则，errno={0}")]
     Os(i32),
+
+    #[error("门页范围不对：起点 {start:#x}，长度 {len:#x}")]
+    BadGate { start: u64, len: u64 },
+}
+
+/// 允许直接进内核的那块门页。过滤规则按指令地址认它，不认系统调用号。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GateRange {
+    pub start: u64,
+    pub len: u64,
+}
+
+impl GateRange {
+    /// 门页必须页对齐、长度为 2 的幂，且在 4 KiB 到 64 KiB 之间。
+    pub fn new(start: u64, len: u64) -> Result<Self, SeccompError> {
+        let valid = (4096..=65536).contains(&len)
+            && len.is_power_of_two()
+            && start != 0
+            && start & (len - 1) == 0
+            && start.checked_add(len).is_some();
+        if !valid {
+            return Err(SeccompError::BadGate { start, len });
+        }
+        Ok(Self { start, len })
+    }
 }
 
 /// 命中之后系统怎么对待这个线程。
@@ -93,10 +134,33 @@ impl SeccompProgram {
     ///
     /// 先验架构：不是 AArch64 直接杀，免得 compat 入口绕过号表。
     pub fn build(syscalls: &[u32], action: HitAction) -> Result<Self, SeccompError> {
+        Self::assemble(syscalls, action, None)
+    }
+
+    /// 和 [`build`](Self::build) 一样，但从 `gate` 里发出的系统调用直接放行。
+    ///
+    /// SIGSYS 处理函数要靠这块门页把活交回内核；不豁免它就会被自己的规则再拦一次。
+    pub fn build_with_gate(
+        syscalls: &[u32],
+        action: HitAction,
+        gate: GateRange,
+    ) -> Result<Self, SeccompError> {
+        Self::assemble(syscalls, action, Some(gate))
+    }
+
+    fn assemble(
+        syscalls: &[u32],
+        action: HitAction,
+        gate: Option<GateRange>,
+    ) -> Result<Self, SeccompError> {
+        let gate = gate
+            .map(|range| GateRange::new(range.start, range.len))
+            .transpose()?;
         let hit = action.ret_value()?;
+        let gate_len = if gate.is_some() { 6usize } else { 0usize };
         let total = 4usize
-            .checked_add(syscalls.len().saturating_mul(2))
-            .and_then(|n| n.checked_add(1))
+            .checked_add(gate_len)
+            .and_then(|n| n.checked_add(syscalls.len().saturating_mul(2)))
             .ok_or(SeccompError::TooLong(usize::MAX))?;
         if total > 4096 {
             return Err(SeccompError::TooLong(total));
@@ -122,6 +186,50 @@ impl SeccompProgram {
             jf: 0,
             k: SECCOMP_RET_KILL_PROCESS,
         });
+
+        if let Some(gate) = gate {
+            // 高 32 位先对；不对就跨过下面四条，直接去查系统调用号。
+            let hi = (gate.start >> 32) as u32;
+            let mask = !((gate.len - 1) as u32);
+            let lo = (gate.start as u32) & mask;
+            ins.push(SockFilter {
+                code: BPF_LD_W_ABS,
+                jt: 0,
+                jf: 0,
+                k: OFF_IP_HI,
+            });
+            ins.push(SockFilter {
+                code: BPF_JMP_JEQ_K,
+                jt: 0,
+                jf: 4,
+                k: hi,
+            });
+            // 低 32 位只看页号，页内哪条指令都算门页。
+            ins.push(SockFilter {
+                code: BPF_LD_W_ABS,
+                jt: 0,
+                jf: 0,
+                k: OFF_IP_LO,
+            });
+            ins.push(SockFilter {
+                code: BPF_ALU_AND_K,
+                jt: 0,
+                jf: 0,
+                k: mask,
+            });
+            ins.push(SockFilter {
+                code: BPF_JMP_JEQ_K,
+                jt: 0,
+                jf: 1,
+                k: lo,
+            });
+            ins.push(SockFilter {
+                code: BPF_RET_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            });
+        }
 
         // 拿系统调用号。
         ins.push(SockFilter {
@@ -175,6 +283,8 @@ impl SeccompProgram {
 
 /// `seccomp(SECCOMP_SET_MODE_FILTER)` 的 mode。
 pub const SECCOMP_SET_MODE_FILTER: libc::c_ulong = 1;
+/// 把同一份过滤器同步到进程里所有线程。
+pub const SECCOMP_FILTER_FLAG_TSYNC: u32 = 1;
 
 /// 把编好的过滤器装到当前线程上。装完就生效，撤不掉。
 ///
@@ -182,6 +292,21 @@ pub const SECCOMP_SET_MODE_FILTER: libc::c_ulong = 1;
 pub fn install_current_thread(
     program: &SeccompProgram,
     no_new_privs: bool,
+) -> Result<(), SeccompError> {
+    install_filter(program, no_new_privs, 0)
+}
+
+/// 装到整个进程，所有线程一起生效。
+///
+/// 已有线程身上挂着别的过滤器时内核会拒绝，这种时候返回错误，不偷偷降级。
+pub fn install_process(program: &SeccompProgram, no_new_privs: bool) -> Result<(), SeccompError> {
+    install_filter(program, no_new_privs, SECCOMP_FILTER_FLAG_TSYNC)
+}
+
+fn install_filter(
+    program: &SeccompProgram,
+    no_new_privs: bool,
+    flags: u32,
 ) -> Result<(), SeccompError> {
     if !cfg!(target_arch = "aarch64") {
         return Err(SeccompError::UnsupportedArch(std::env::consts::ARCH));
@@ -203,7 +328,7 @@ pub fn install_current_thread(
         libc::syscall(
             SYS_SECCOMP,
             SECCOMP_SET_MODE_FILTER,
-            0usize,
+            flags as usize,
             &raw const fprog,
         )
     };
@@ -230,6 +355,8 @@ fn last_os_error() -> SeccompError {
 
 /// arm64 通用系统调用号。只列我们真正会拦或会答的。
 pub mod nr {
+    pub const GETCWD: u32 = 17;
+    pub const FCNTL: u32 = 25;
     pub const IOCTL: u32 = 29;
     pub const MKDIRAT: u32 = 34;
     pub const UNLINKAT: u32 = 35;
@@ -237,13 +364,22 @@ pub mod nr {
     pub const LINKAT: u32 = 37;
     pub const RENAMEAT: u32 = 38;
     pub const FACCESSAT: u32 = 48;
+    pub const CHDIR: u32 = 49;
+    pub const FCHMOD: u32 = 52;
     pub const FCHMODAT: u32 = 53;
     pub const FCHOWNAT: u32 = 54;
     pub const OPENAT: u32 = 56;
+    pub const CLOSE: u32 = 57;
     pub const GETDENTS64: u32 = 61;
+    pub const LSEEK: u32 = 62;
+    pub const READ: u32 = 63;
+    pub const WRITE: u32 = 64;
     pub const READLINKAT: u32 = 78;
     pub const NEWFSTATAT: u32 = 79;
+    pub const FSTAT: u32 = 80;
     pub const UTIMENSAT: u32 = 88;
+    pub const FUTEX: u32 = 98;
+    pub const EXIT_GROUP: u32 = 94;
     pub const PTRACE: u32 = 117;
     pub const KILL: u32 = 129;
     pub const TKILL: u32 = 130;
@@ -271,11 +407,14 @@ pub mod nr {
     pub const SENDMSG: u32 = 211;
     pub const RECVMSG: u32 = 212;
     pub const EXECVE: u32 = 221;
+    pub const MUNMAP: u32 = 215;
+    pub const MMAP: u32 = 222;
     pub const ACCEPT4: u32 = 242;
     pub const PROCESS_VM_READV: u32 = 270;
     pub const PROCESS_VM_WRITEV: u32 = 271;
     pub const RENAMEAT2: u32 = 276;
     pub const GETRANDOM: u32 = 278;
+    pub const MEMFD_CREATE: u32 = 279;
     pub const EXECVEAT: u32 = 281;
     pub const STATX: u32 = 291;
     pub const OPENAT2: u32 = 437;

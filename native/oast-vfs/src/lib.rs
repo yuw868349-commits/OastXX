@@ -71,6 +71,17 @@ pub enum Resolved<'a> {
     Deny,
 }
 
+/// 热路径上的查询结果。路径片段直接借表里的字节，不分配。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsMatch<'a, 'p> {
+    /// 合成文件。
+    Synthetic(&'a SyntheticFile),
+    /// 改写到真目录；`rest` 是去掉前导斜杠后的剩余部分，可能为空。
+    Redirect { target: &'a [u8], rest: &'p [u8] },
+    /// 这个槽位不许碰。
+    Deny,
+}
+
 /// 路径规则表。构建完是只读的，可以在热路径里共享。
 #[derive(Debug, Clone, Default)]
 pub struct VirtualFs {
@@ -112,6 +123,39 @@ impl VirtualFs {
         let prefix = normalize_path(virtual_prefix)?;
         self.prefixes.insert(prefix, PrefixAction::Deny);
         Ok(())
+    }
+
+    /// 查一个已经归一化的字节路径。信号处理里也走这条，不分配。
+    #[must_use]
+    pub fn match_bytes<'a, 'p>(&'a self, normalized: &'p [u8]) -> Option<FsMatch<'a, 'p>> {
+        for (path, file) in &self.exact {
+            if path.as_bytes() == normalized {
+                return Some(FsMatch::Synthetic(file));
+            }
+        }
+
+        let mut best: Option<(&str, &PrefixAction)> = None;
+        for (prefix, action) in &self.prefixes {
+            if !covers_bytes(prefix, normalized) {
+                continue;
+            }
+            if best.is_none_or(|(old, _)| prefix.len() > old.len()) {
+                best = Some((prefix.as_str(), action));
+            }
+        }
+
+        let (prefix, action) = best?;
+        match action {
+            PrefixAction::Deny => Some(FsMatch::Deny),
+            PrefixAction::Redirect(target) => {
+                let rest = normalized.get(prefix.len()..).unwrap_or_default();
+                let rest = rest.strip_prefix(b"/").unwrap_or(rest);
+                Some(FsMatch::Redirect {
+                    target: target.as_os_str().as_encoded_bytes(),
+                    rest,
+                })
+            }
+        }
     }
 
     /// 查一个路径。`None` 表示不归我们管，原样交给内核。
@@ -161,31 +205,69 @@ impl VirtualFs {
 
 /// 归一化绝对路径：去掉 `.`、重复斜杠，`..` 往回消，但不许越过根。
 pub fn normalize_path(path: &str) -> Result<String, VfsError> {
-    if !path.starts_with('/') || path.contains('\0') {
+    let mut out = vec![0u8; path.len().max(1)];
+    let Some(len) = normalize_in_place(path.as_bytes(), &mut out) else {
         return Err(VfsError::BadPath(path.to_owned()));
+    };
+    out.truncate(len);
+    String::from_utf8(out).map_err(|_| VfsError::BadPath(path.to_owned()))
+}
+
+/// 把绝对路径归一化写进 `out`，返回写入长度。
+///
+/// 不分配。路径必须以 `/` 开头、不含 NUL，缓冲至少和输入一样长。
+/// 非法路径或缓冲不够时返回 `None`。
+#[must_use]
+pub fn normalize_in_place(path: &[u8], out: &mut [u8]) -> Option<usize> {
+    if path.first() != Some(&b'/') || path.contains(&0) || out.is_empty() {
+        return None;
     }
 
-    let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
+    out[0] = b'/';
+    let mut len = 1usize;
+    let mut at = 1usize;
+    while at < path.len() {
+        while at < path.len() && path[at] == b'/' {
+            at += 1;
+        }
+        if at >= path.len() {
+            break;
+        }
+        let start = at;
+        while at < path.len() && path[at] != b'/' {
+            at += 1;
+        }
+        let segment = &path[start..at];
+        match segment {
+            b"." => {}
+            b".." => {
+                if len > 1 {
+                    len = match out
+                        .get(1..len)
+                        .and_then(|tail| tail.iter().rposition(|&b| b == b'/'))
+                    {
+                        Some(pos) => pos + 1,
+                        None => 1,
+                    };
+                }
             }
-            other => parts.push(other),
+            _ => {
+                let slash = usize::from(len > 1);
+                let need = len.checked_add(slash)?.checked_add(segment.len())?;
+                if need > out.len() {
+                    return None;
+                }
+                if slash == 1 {
+                    out[len] = b'/';
+                    len += 1;
+                }
+                out.get_mut(len..len + segment.len())?
+                    .copy_from_slice(segment);
+                len += segment.len();
+            }
         }
     }
-
-    if parts.is_empty() {
-        return Ok("/".to_owned());
-    }
-
-    let mut out = String::with_capacity(path.len());
-    for part in parts {
-        out.push('/');
-        out.push_str(part);
-    }
-    Ok(out)
+    Some(len)
 }
 
 fn covers(prefix: &str, path: &str) -> bool {
@@ -196,4 +278,15 @@ fn covers(prefix: &str, path: &str) -> bool {
         return true;
     }
     path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/')
+}
+
+fn covers_bytes(prefix: &str, path: &[u8]) -> bool {
+    let prefix = prefix.as_bytes();
+    if prefix == b"/" {
+        return path.first() == Some(&b'/');
+    }
+    if path == prefix {
+        return true;
+    }
+    path.starts_with(prefix) && path.get(prefix.len()) == Some(&b'/')
 }

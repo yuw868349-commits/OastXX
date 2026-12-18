@@ -6,8 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "seccomp-BPF 程序与系统调用常量"
+description = "seccomp-BPF 程序、SIGSYS 运行时与系统调用常量"
 
 [dependencies]
 libc.workspace = true
 thiserror.workspace = true
+oast-core = { path = "../oast-core" }
+oast-vfs = { path = "../oast-vfs" }
+oast-binder = { path = "../oast-binder" }

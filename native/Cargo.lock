@@ -336,6 +336,7 @@ dependencies = [
 name = "oast-binder"
 version = "0.1.0"
 dependencies = [
+ "oast-core",
  "thiserror 2.0.21",
 ]
 
@@ -403,6 +404,9 @@ name = "oast-sys"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "oast-binder",
+ "oast-core",
+ "oast-vfs",
  "thiserror 2.0.21",
 ]
 
